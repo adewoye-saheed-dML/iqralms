@@ -2215,6 +2215,13 @@ class SessionalExamAnswerAudioStreamView(AcademyScopedView, APIView):
             raise Http404("Audio file not found on disk.")
 
 
+@extend_schema(
+    responses={
+        200: OpenApiResponse(response=OpenApiTypes.BINARY, description="Assignment answer audio stream / download"),
+        403: OpenApiResponse(description="Permission denied"),
+        404: OpenApiResponse(description="Submission or audio not found"),
+    }
+)
 class AssignmentQuestionAudioMediaView(AcademyScopedView, APIView):
     """GET /api/assessment/organizations/<org_pk>/assignments/submissions/<sub_pk>/answers/<ans_pk>/audio/"""
 
