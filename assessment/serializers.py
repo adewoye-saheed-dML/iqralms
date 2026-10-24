@@ -1036,6 +1036,19 @@ class StudentAssignmentCreateSerializer(AcademyScopedSerializerMixin, serializer
         write_only=True,
     )
 
+    def to_internal_value(self, data):
+        if hasattr(data, "copy"):
+            data = data.copy()
+        elif isinstance(data, dict):
+            data = dict(data)
+        if isinstance(data, dict) and "questions" in data and isinstance(data["questions"], str):
+            import json
+            try:
+                data["questions"] = json.loads(data["questions"])
+            except Exception:
+                pass
+        return super().to_internal_value(data)
+
     class Meta:
         model = StudentAssignment
         fields = [
