@@ -44,6 +44,8 @@ from .views import (
     ParentWardSessionalExamsView,
     SessionalExamAnswerAudioStreamView,
     SessionalExamReviewView,
+    AssignmentQuestionAudioMediaView,
+    StudentSessionalReportCardView,
 )
 
 app_name = "assessment"
@@ -239,6 +241,22 @@ urlpatterns = [
         f"{ACADEMY}sessional-exams/ward/<int:student_id>/",
         ParentWardSessionalExamsView.as_view(),
         name="sessional-exam-ward",
+    ),
+    path(
+        f"{ACADEMY}assignments/submissions/<int:sub_pk>/answers/<int:ans_pk>/audio/",
+        AssignmentQuestionAudioMediaView.as_view(),
+        name="assignment-question-audio",
+    ),
+    path(
+        f"{ACADEMY}students/<int:student_pk>/report-card/download/",
+        StudentSessionalReportCardView.as_view(),
+        {"export_format": "pdf"},
+        name="student-sessional-report-card-pdf",
+    ),
+    path(
+        f"{ACADEMY}students/<int:student_pk>/report-card/",
+        StudentSessionalReportCardView.as_view(),
+        name="student-sessional-report-card",
     ),
 
     # Numeric routes last: they would otherwise shadow the literals above.

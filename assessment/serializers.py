@@ -41,6 +41,8 @@ from .models import (
     AssessmentRubric,
     AssessmentScore,
     AssignmentSubmission,
+    AssignmentQuestion,
+    AssignmentQuestionAnswer,
     ProgressSnapshot,
     SessionAssessment,
     StudentAssignment,
@@ -696,6 +698,74 @@ class ProgressSnapshotCreateSerializer(AcademyScopedSerializerMixin, serializers
 
 # --- Assignment and Submission Serializers ----------------------------------
 
+class AssignmentQuestionSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AssignmentQuestion
+        fields = [
+            "id",
+            "assignment_id",
+            "question_number",
+            "question_text",
+            "marks_allotted",
+            "question_type",
+            "surah_number",
+            "ayah_start",
+            "ayah_end",
+            "model_answer",
+            "options",
+            "correct_answer",
+            "created_at",
+        ]
+        read_only_fields = ["id", "created_at"]
+
+
+class AssignmentQuestionAnswerSerializer(serializers.ModelSerializer):
+    question_text = serializers.CharField(source="question.question_text", read_only=True)
+    marks_allotted = serializers.DecimalField(source="question.marks_allotted", max_digits=5, decimal_places=2, read_only=True)
+    question_type = serializers.CharField(source="question.question_type", read_only=True)
+    question_number = serializers.IntegerField(source="question.question_number", read_only=True)
+    options = serializers.JSONField(source="question.options", read_only=True)
+    audio_recording = serializers.SerializerMethodField()
+    audio_recording_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = AssignmentQuestionAnswer
+        fields = [
+            "id",
+            "question_id",
+            "question_number",
+            "question_text",
+            "question_type",
+            "marks_allotted",
+            "options",
+            "selected_option",
+            "written_response",
+            "audio_recording",
+            "audio_recording_url",
+            "marks_awarded",
+            "teacher_comment",
+        ]
+
+    def _resolve_audio_url(self, obj) -> str | None:
+        if not obj.audio_recording:
+            return None
+        from curriculum.audio import placement_audio_access
+
+        try:
+            return placement_audio_access(obj.audio_recording.name)
+        except Exception:
+            pass
+        return None
+
+    @extend_schema_field(serializers.CharField(allow_null=True))
+    def get_audio_recording(self, obj) -> str | None:
+        return self._resolve_audio_url(obj)
+
+    @extend_schema_field(serializers.CharField(allow_null=True))
+    def get_audio_recording_url(self, obj) -> str | None:
+        return self._resolve_audio_url(obj)
+
+
 class AssignmentSubmissionSerializer(serializers.ModelSerializer):
     student = serializers.SerializerMethodField()
     graded_by = serializers.SerializerMethodField()
@@ -707,6 +777,7 @@ class AssignmentSubmissionSerializer(serializers.ModelSerializer):
     ayah_end = serializers.IntegerField(source="assignment.ayah_end", read_only=True)
     audio_recording = serializers.SerializerMethodField()
     attachment_file = serializers.SerializerMethodField()
+    question_answers = AssignmentQuestionAnswerSerializer(many=True, read_only=True)
 
     class Meta:
         model = AssignmentSubmission
@@ -730,6 +801,7 @@ class AssignmentSubmissionSerializer(serializers.ModelSerializer):
             "score",
             "teacher_feedback",
             "rubric_scores",
+            "question_answers",
         ]
         read_only_fields = fields
 
@@ -825,6 +897,11 @@ class AssignmentGradeSerializer(serializers.Serializer):
         required=False,
         default=False,
     )
+    question_grades = serializers.ListField(
+        child=serializers.DictField(),
+        required=False,
+        default=list,
+    )
 
 
 class StudentAssignmentSerializer(serializers.ModelSerializer):
@@ -836,6 +913,9 @@ class StudentAssignmentSerializer(serializers.ModelSerializer):
     pending_submissions_count = serializers.SerializerMethodField()
     my_submission = serializers.SerializerMethodField()
     resource_file = serializers.SerializerMethodField()
+    questions = AssignmentQuestionSerializer(many=True, read_only=True)
+    question_count = serializers.IntegerField(read_only=True)
+    computed_total_marks = serializers.DecimalField(max_digits=6, decimal_places=2, read_only=True)
 
     class Meta:
         model = StudentAssignment
@@ -855,6 +935,7 @@ class StudentAssignmentSerializer(serializers.ModelSerializer):
             "ayah_end",
             "due_date",
             "max_score",
+            "computed_total_marks",
             "rubric",
             "resource_file",
             "created_by",
@@ -863,6 +944,8 @@ class StudentAssignmentSerializer(serializers.ModelSerializer):
             "submissions_count",
             "pending_submissions_count",
             "my_submission",
+            "questions",
+            "question_count",
         ]
         read_only_fields = fields
 
@@ -947,6 +1030,11 @@ class StudentAssignmentCreateSerializer(AcademyScopedSerializerMixin, serializer
         required=False,
         allow_null=True,
     )
+    questions = serializers.ListField(
+        child=serializers.DictField(),
+        required=False,
+        write_only=True,
+    )
 
     class Meta:
         model = StudentAssignment
@@ -964,6 +1052,7 @@ class StudentAssignmentCreateSerializer(AcademyScopedSerializerMixin, serializer
             "max_score",
             "rubric",
             "resource_file",
+            "questions",
         ]
 
     def validate(self, attrs):
@@ -1005,11 +1094,53 @@ class StudentAssignmentCreateSerializer(AcademyScopedSerializerMixin, serializer
         if not org:
             raise serializers.ValidationError("Organization context is required.")
         user = self.context["request"].user
-        return StudentAssignment.objects.create(
+        from decimal import Decimal
+        questions_data = validated_data.pop("questions", None)
+        assignment = StudentAssignment.objects.create(
             organization=org,
             created_by=user,
             **validated_data,
         )
+        if questions_data:
+            for idx, q_data in enumerate(questions_data, start=1):
+                AssignmentQuestion.objects.create(
+                    assignment=assignment,
+                    question_number=q_data.get("question_number", idx),
+                    question_text=q_data.get("question_text", ""),
+                    marks_allotted=Decimal(str(q_data.get("marks_allotted", "10.00"))),
+                    question_type=q_data.get("question_type", QuestionType.ORAL_RECITATION),
+                    surah_number=q_data.get("surah_number"),
+                    ayah_start=q_data.get("ayah_start"),
+                    ayah_end=q_data.get("ayah_end"),
+                    model_answer=q_data.get("model_answer", ""),
+                    options=q_data.get("options", []),
+                    correct_answer=q_data.get("correct_answer", ""),
+                )
+            assignment.recalculate_total_marks()
+        return assignment
+
+    def update(self, instance, validated_data):
+        from decimal import Decimal
+        questions_data = validated_data.pop("questions", None)
+        assignment = super().update(instance, validated_data)
+        if questions_data is not None:
+            assignment.questions.all().delete()
+            for idx, q_data in enumerate(questions_data, start=1):
+                AssignmentQuestion.objects.create(
+                    assignment=assignment,
+                    question_number=q_data.get("question_number", idx),
+                    question_text=q_data.get("question_text", ""),
+                    marks_allotted=Decimal(str(q_data.get("marks_allotted", "10.00"))),
+                    question_type=q_data.get("question_type", QuestionType.ORAL_RECITATION),
+                    surah_number=q_data.get("surah_number"),
+                    ayah_start=q_data.get("ayah_start"),
+                    ayah_end=q_data.get("ayah_end"),
+                    model_answer=q_data.get("model_answer", ""),
+                    options=q_data.get("options", []),
+                    correct_answer=q_data.get("correct_answer", ""),
+                )
+            assignment.recalculate_total_marks()
+        return assignment
 
 
 class StudentLearningSpaceSessionAssessmentSerializer(serializers.Serializer):
@@ -1422,6 +1553,33 @@ class QuestionGradeItemSerializer(serializers.Serializer):
 class SessionalExamGradeSubmissionSerializer(serializers.Serializer):
     grades = QuestionGradeItemSerializer(many=True)
     general_feedback = serializers.CharField(required=False, allow_blank=True, default="")
+
+
+class ReportCardSubjectScoreSerializer(serializers.Serializer):
+    track_id = serializers.IntegerField()
+    track_name = serializers.CharField()
+    level_id = serializers.IntegerField(allow_null=True)
+    level_name = serializers.CharField(allow_null=True)
+    teacher_name = serializers.CharField(allow_null=True)
+    exam_id = serializers.IntegerField(allow_null=True)
+    exam_title = serializers.CharField(allow_null=True)
+    academic_session = serializers.CharField()
+    marks_obtained = serializers.DecimalField(max_digits=6, decimal_places=2)
+    total_marks = serializers.DecimalField(max_digits=6, decimal_places=2)
+    percentage = serializers.DecimalField(max_digits=5, decimal_places=2)
+    grade = serializers.CharField()
+    passed = serializers.BooleanField()
+    general_feedback = serializers.CharField(allow_blank=True)
+    questions_breakdown = serializers.ListField(child=serializers.DictField())
+
+
+class SessionalReportCardSerializer(serializers.Serializer):
+    student = serializers.DictField()
+    organization = serializers.DictField()
+    academic_session = serializers.CharField()
+    subjects = ReportCardSubjectScoreSerializer(many=True)
+    summary = serializers.DictField()
+    issued_at = serializers.DateTimeField()
 
 
 

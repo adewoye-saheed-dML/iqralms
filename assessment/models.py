@@ -1369,6 +1369,21 @@ class StudentAssignment(models.Model):
     class Meta:
         ordering = ["-created_at", "-pk"]
 
+    @property
+    def question_count(self) -> int:
+        return self.questions.count()
+
+    @property
+    def computed_total_marks(self) -> Decimal:
+        agg = self.questions.aggregate(models.Sum("marks_allotted"))["marks_allotted__sum"]
+        return agg if agg is not None else Decimal(str(self.max_score or 100))
+
+    def recalculate_total_marks(self):
+        agg = self.questions.aggregate(models.Sum("marks_allotted"))["marks_allotted__sum"]
+        if agg is not None and agg > Decimal("0.00"):
+            self.max_score = int(agg.to_integral_value()) if agg % 1 == 0 else int(agg)
+            self.save(update_fields=["max_score", "updated_at"])
+
     def _is_active_here(self, user):
         if not self.organization or not user:
             return False
@@ -1523,8 +1538,174 @@ class AssignmentSubmission(models.Model):
         self.save()
         return self
 
+    def calculate_results(self):
+        total = Decimal("0.00")
+        for ans in self.question_answers.all():
+            if ans.marks_awarded is not None:
+                total += ans.marks_awarded
+        self.score = total
+        self.status = SubmissionStatus.GRADED
+        self.save(update_fields=["score", "status"])
+        return total
+
     def __str__(self):
         return f"Submission by {self.student.username} for {self.assignment.title}"
+
+
+class QuestionType(models.TextChoices):
+    ORAL_RECITATION = "oral_recitation", "Oral Recitation"
+    OBJECTIVE = "objective", "Multiple Choice / Objective"
+    WRITTEN = "written", "Written Answer"
+    TAJWEED_RULES = "tajweed_rules", "Tajweed Rules / Theory"
+    MEMORIZATION = "memorization", "Hifz / Memorization"
+
+
+class AssignmentQuestion(models.Model):
+    """An individual question or task on a Student Assignment with explicit mark allotted."""
+
+    assignment = models.ForeignKey(
+        StudentAssignment,
+        on_delete=models.CASCADE,
+        related_name="questions",
+    )
+    question_number = models.PositiveIntegerField(
+        default=1,
+        validators=[MinValueValidator(1)],
+    )
+    question_text = models.TextField(help_text="The prompt, recitation instruction, or question text")
+    marks_allotted = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        default=Decimal("10.00"),
+        validators=[MinValueValidator(Decimal("0.50"))],
+        help_text="Mark allotted to this question (e.g. 10.00, 20.00)",
+    )
+    question_type = models.CharField(
+        max_length=30,
+        choices=QuestionType.choices,
+        default=QuestionType.ORAL_RECITATION,
+    )
+    surah_number = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(114)],
+        help_text="Optional Quran Surah number (1-114)",
+    )
+    ayah_start = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+        help_text="Optional starting Ayah number",
+    )
+    ayah_end = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1)],
+        help_text="Optional ending Ayah number",
+    )
+    model_answer = models.TextField(
+        blank=True,
+        help_text="Optional grading guide, sample recitation standard, or model answer",
+    )
+    options = models.JSONField(
+        default=list,
+        blank=True,
+        help_text="List of choices for objective questions, e.g. [{'id': 'A', 'text': 'Idghaam'}, {'id': 'B', 'text': 'Ikhfa'}]",
+    )
+    correct_answer = models.CharField(
+        max_length=255,
+        blank=True,
+        help_text="Correct option key or answer text for objective questions",
+    )
+    created_at = models.DateTimeField(default=dj_timezone.now)
+
+    class Meta:
+        ordering = ["assignment", "question_number", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["assignment", "question_number"],
+                name="unique_question_number_per_assignment",
+            )
+        ]
+
+    def clean(self):
+        errors = {}
+        if self.ayah_start and self.ayah_end and self.ayah_end < self.ayah_start:
+            errors["ayah_end"] = ValidationError("Ending ayah cannot precede starting ayah.")
+        if self.marks_allotted is not None and self.marks_allotted <= Decimal("0.00"):
+            errors["marks_allotted"] = ValidationError("Mark allotted must be greater than zero.")
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"Q{self.question_number} ({self.marks_allotted} marks) - {self.assignment.title}"
+
+
+class AssignmentQuestionAnswer(models.Model):
+    """A student's answer to a specific question on an assignment,
+    including the marks awarded against the marks allotted."""
+
+    submission = models.ForeignKey(
+        AssignmentSubmission,
+        on_delete=models.CASCADE,
+        related_name="question_answers",
+    )
+    question = models.ForeignKey(
+        AssignmentQuestion,
+        on_delete=models.CASCADE,
+        related_name="answers",
+    )
+    selected_option = models.CharField(
+        max_length=255,
+        blank=True,
+        help_text="Selected option key or text for objective questions",
+    )
+    written_response = models.TextField(blank=True)
+    audio_recording = models.FileField(
+        upload_to=assignment_audio_path,
+        null=True,
+        blank=True,
+        validators=[validate_placement_audio],
+    )
+    marks_awarded = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("0.00"))],
+        help_text="Marks awarded by teacher out of question.marks_allotted",
+    )
+    teacher_comment = models.TextField(blank=True)
+
+    class Meta:
+        ordering = ["question__question_number", "pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["submission", "question"],
+                name="unique_answer_per_question_in_assignment_submission",
+            )
+        ]
+
+    def clean(self):
+        errors = {}
+        if self.marks_awarded is not None and self.question_id:
+            if self.marks_awarded > self.question.marks_allotted:
+                errors["marks_awarded"] = ValidationError(
+                    f"Marks awarded ({self.marks_awarded}) cannot exceed mark allotted ({self.question.marks_allotted})."
+                )
+        if errors:
+            raise ValidationError(errors)
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"Answer for Q{self.question.question_number} ({self.marks_awarded}/{self.question.marks_allotted})"
 
 
 # --- Sessional Examinations & Question-by-Question Grading -------------------
@@ -1535,14 +1716,6 @@ class SessionalExamStatus(models.TextChoices):
     PUBLISHED = "published", "Published"
     REJECTED = "rejected", "Changes Requested"
     CLOSED = "closed", "Closed"
-
-
-class QuestionType(models.TextChoices):
-    ORAL_RECITATION = "oral_recitation", "Oral Recitation"
-    OBJECTIVE = "objective", "Multiple Choice / Objective"
-    WRITTEN = "written", "Written Answer"
-    TAJWEED_RULES = "tajweed_rules", "Tajweed Rules / Theory"
-    MEMORIZATION = "memorization", "Hifz / Memorization"
 
 
 def exam_audio_path(instance, filename):
