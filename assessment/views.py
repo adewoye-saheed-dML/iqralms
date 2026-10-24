@@ -18,7 +18,7 @@ from decimal import Decimal
 
 from django.db import transaction
 from django.db.models import Q
-from django.http import FileResponse, Http404
+from django.http import FileResponse, Http404, HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone as dj_timezone
 from django.utils.dateparse import parse_datetime
@@ -47,6 +47,8 @@ from scheduling.models import Booking
 from .models import (
     AssessmentRubric,
     AssignmentSubmission,
+    AssignmentQuestion,
+    AssignmentQuestionAnswer,
     ProgressSnapshot,
     SessionAssessment,
     StudentAssignment,
@@ -94,6 +96,7 @@ from .serializers import (
     SessionalExamSubmitAnswersSerializer,
     SessionalExamGradeSubmissionSerializer,
     SessionalExamReviewSerializer,
+    SessionalReportCardSerializer,
 )
 
 #: One query for an assessment plus everything the read serializers touch.
@@ -1199,16 +1202,81 @@ class AssignmentSubmissionCreateView(AcademyScopedView, generics.CreateAPIView):
         if assignment.assigned_student_id and assignment.assigned_student_id != user.id:
             raise PermissionDenied("This assignment is assigned to another student.")
 
+        data = request.data
+        raw_answers = None
+        if hasattr(data, "get"):
+            raw_answers = data.get("answers")
+        elif isinstance(data, dict):
+            raw_answers = data.get("answers")
+
+        if isinstance(raw_answers, str):
+            try:
+                import json
+
+                raw_answers = json.loads(raw_answers)
+            except Exception:
+                raw_answers = None
+
+        existing = AssignmentSubmission.objects.filter(
+            assignment=assignment, student=user
+        ).first()
+
+        has_question_answers = isinstance(raw_answers, list) and len(raw_answers) > 0
+        if has_question_answers:
+            if existing:
+                if existing.status == SubmissionStatus.GRADED:
+                    raise ValidationError({"detail": "This assignment has already been graded."})
+                existing.status = SubmissionStatus.SUBMITTED
+                existing.save(update_fields=["status"])
+                submission = existing
+            else:
+                submission = AssignmentSubmission.objects.create(
+                    assignment=assignment,
+                    student=user,
+                    status=SubmissionStatus.SUBMITTED,
+                )
+
+            for item in raw_answers:
+                q_id = item.get("question_id")
+                q = assignment.questions.filter(id=q_id).first()
+                if not q:
+                    continue
+                w_resp = item.get("written_response", "")
+                sel_opt = item.get("selected_option", "")
+                audio_file = request.FILES.get(f"audio_question_{q.id}")
+
+                q_ans, _ = AssignmentQuestionAnswer.objects.get_or_create(
+                    submission=submission,
+                    question=q,
+                )
+                q_ans.written_response = w_resp
+                q_ans.selected_option = sel_opt
+                if audio_file:
+                    q_ans.audio_recording = audio_file
+
+                if q.question_type == QuestionType.OBJECTIVE and q.correct_answer:
+                    if sel_opt and sel_opt.strip().upper() == q.correct_answer.strip().upper():
+                        q_ans.marks_awarded = q.marks_allotted
+                    else:
+                        q_ans.marks_awarded = Decimal("0.00")
+
+                q_ans.save()
+
+            all_objective = all(q.question_type == QuestionType.OBJECTIVE for q in assignment.questions.all())
+            if all_objective and assignment.questions.exists():
+                submission.calculate_results()
+
+            output_serializer = AssignmentSubmissionSerializer(
+                submission, context=self.get_serializer_context()
+            )
+            return Response(output_serializer.data, status=status.HTTP_201_CREATED)
+
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
         audio = serializer.validated_data.get("audio_recording")
         text = serializer.validated_data.get("written_response", "")
         attachment = serializer.validated_data.get("attachment_file")
-
-        existing = AssignmentSubmission.objects.filter(
-            assignment=assignment, student=user
-        ).first()
 
         if existing:
             if existing.status == SubmissionStatus.GRADED:
@@ -1269,6 +1337,29 @@ class SubmissionGradeView(AcademyScopedView, generics.GenericAPIView):
 
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+
+        question_grades = serializer.validated_data.get("question_grades", [])
+        if question_grades:
+            for item in question_grades:
+                q_id = item.get("question_id")
+                ans = submission.question_answers.filter(question_id=q_id).first()
+                if ans:
+                    if "marks_awarded" in item and item["marks_awarded"] is not None:
+                        ans.marks_awarded = Decimal(str(item["marks_awarded"]))
+                    if "teacher_comment" in item:
+                        ans.teacher_comment = item["teacher_comment"]
+                    ans.save()
+            submission.calculate_results()
+            feedback = serializer.validated_data.get("teacher_feedback", "")
+            if feedback:
+                submission.teacher_feedback = feedback
+            submission.graded_by = user
+            submission.graded_at = dj_timezone.now()
+            submission.save()
+            return Response(
+                AssignmentSubmissionSerializer(submission, context=self.get_serializer_context()).data,
+                status=status.HTTP_200_OK,
+            )
 
         score = serializer.validated_data.get("score")
         feedback = serializer.validated_data.get("teacher_feedback", "")
@@ -2122,6 +2213,100 @@ class SessionalExamAnswerAudioStreamView(AcademyScopedView, APIView):
             )
         except FileNotFoundError:
             raise Http404("Audio file not found on disk.")
+
+
+class AssignmentQuestionAudioMediaView(AcademyScopedView, APIView):
+    """GET /api/assessment/organizations/<org_pk>/assignments/submissions/<sub_pk>/answers/<ans_pk>/audio/"""
+
+    permission_classes = [IsAuthenticated, IsOrganizationMember]
+
+    def get(self, request, organization_pk, sub_pk, ans_pk, *args, **kwargs):
+        submission = get_object_or_404(
+            AssignmentSubmission.objects.in_organization(self.organization),
+            pk=sub_pk,
+        )
+        answer = get_object_or_404(submission.question_answers.all(), pk=ans_pk)
+        user = request.user
+        membership = self.caller_membership
+
+        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
+        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
+        is_student = submission.student_id == user.id
+        is_parent = False
+        if user.role == Role.PARENT:
+            is_parent = ParentLink.objects.filter(parent=user, student=submission.student).exists()
+
+        if not (is_manager or is_teacher or is_student or is_parent):
+            raise PermissionDenied("You do not have permission to access this audio recording.")
+
+        if not answer.audio_recording:
+            raise Http404("No audio recording attached to this answer.")
+
+        try:
+            if getattr(answer.audio_recording.storage, "provides_signed_urls", False):
+                from django.http import HttpResponseRedirect
+
+                return HttpResponseRedirect(
+                    answer.audio_recording.storage.signed_url(answer.audio_recording.name, expires_in=300)
+                )
+            file_handle = answer.audio_recording.open("rb")
+            return FileResponse(
+                file_handle,
+                content_type="audio/webm",
+                filename=os.path.basename(answer.audio_recording.name),
+            )
+        except FileNotFoundError:
+            raise Http404("Audio file not found on disk.")
+
+
+class StudentSessionalReportCardView(AcademyScopedView, APIView):
+    """GET /api/assessment/organizations/<org_pk>/students/<student_pk>/report-card/
+
+    Provides official multi-subject academic sessional report card and
+    downloadable branded PDF for students and parents of minor wards.
+    """
+
+    permission_classes = [IsAuthenticated, IsOrganizationMember]
+
+    @extend_schema(
+        responses={200: SessionalReportCardSerializer},
+    )
+    def get(self, request, organization_pk, student_pk, *args, **kwargs):
+        student = get_object_or_404(User.objects.filter(role=Role.STUDENT), pk=student_pk)
+        from .report_card_services import (
+            check_report_card_access,
+            generate_student_sessional_report_data,
+            generate_sessional_report_pdf,
+        )
+
+        if not check_report_card_access(request.user, student, self.organization):
+            raise PermissionDenied("You do not have permission to view this student's report sheet.")
+
+        academic_session = request.query_params.get("academic_session")
+        report_data = generate_student_sessional_report_data(
+            organization=self.organization,
+            student_id=student.id,
+            academic_session=academic_session,
+        )
+
+        fmt = (
+            request.query_params.get("format")
+            or kwargs.get("export_format")
+            or kwargs.get("format")
+            or ""
+        ).lower()
+        download = request.query_params.get("download", "").lower() in ["1", "true", "yes"]
+
+        if fmt == "pdf" or download:
+            pdf_bytes = generate_sessional_report_pdf(report_data)
+            safe_session = (report_data.get("academic_session") or "session").replace(" ", "_").replace("/", "-")
+            filename = f"Report_Sheet_{student.username}_{safe_session}.pdf"
+            response = HttpResponse(pdf_bytes, content_type="application/pdf")
+            response["Content-Disposition"] = f'attachment; filename="{filename}"'
+            return response
+
+        return Response(report_data, status=status.HTTP_200_OK)
+
 
 
 
