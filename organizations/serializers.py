@@ -123,6 +123,11 @@ class OrganizationSerializer(serializers.ModelSerializer):
                     role=OrganizationRole.OWNER,
                     status=MembershipStatus.ACTIVE,
                 )
+                try:
+                    from curriculum.services import ensure_default_quran_mushaf
+                    ensure_default_quran_mushaf(organization)
+                except Exception:
+                    pass
             # Nothing above touches creator.role. That is the point of Phase 1:
             # organization authority and account role are separate concepts.
         except DjangoValidationError as exc:

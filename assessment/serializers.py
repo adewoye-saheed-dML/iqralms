@@ -1592,6 +1592,7 @@ class SessionalReportCardSerializer(serializers.Serializer):
     academic_session = serializers.CharField()
     subjects = ReportCardSubjectScoreSerializer(many=True)
     summary = serializers.DictField()
+    grading_scale = serializers.ListField(child=serializers.DictField(), required=False)
     issued_at = serializers.DateTimeField()
 
 

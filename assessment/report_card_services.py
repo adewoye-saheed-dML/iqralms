@@ -269,7 +269,7 @@ def generate_student_sessional_report_data(
     elif overall_pct >= Decimal("50.00"):
         overall_status = "PASSED / PROMOTED"
     else:
-        overall_status = "NEEDS IMPROVEMENT"
+        overall_status = "FAILED / NEEDS IMPROVEMENT"
 
     branding = get_academy_branding_data(organization.id)
     logo_url = branding.get("logoUrl") or ""
@@ -305,6 +305,13 @@ def generate_student_sessional_report_data(
             "overall_grade_description": overall_desc,
             "overall_status": overall_status,
         },
+        "grading_scale": [
+            {"range": "85.00% – 100.00%", "grade": "A", "description": "Distinction"},
+            {"range": "70.00% – 84.99%", "grade": "B", "description": "Very Good"},
+            {"range": "60.00% – 69.99%", "grade": "C", "description": "Credit"},
+            {"range": "50.00% – 59.99%", "grade": "D", "description": "Pass"},
+            {"range": "Below 50.00%", "grade": "F", "description": "Fail"},
+        ],
         "issued_at": dj_timezone.now().isoformat(),
     }
 
@@ -622,7 +629,65 @@ def generate_sessional_report_pdf(report_data: dict) -> bytes:
         ])
     )
     story.append(summary_table)
-    story.append(Spacer(1, 24))
+    story.append(Spacer(1, 14))
+
+    # Official Grading Scale & Performance Criteria Key
+    story.append(Paragraph("OFFICIAL GRADING SCALE & EVALUATION KEY", section_heading))
+    scale_data = [
+        [
+            Paragraph("Percentage Range", cell_header),
+            Paragraph("Grade", cell_header),
+            Paragraph("Classification", cell_header),
+            Paragraph("Academic Performance Standard & Remarks", cell_header),
+        ],
+        [
+            Paragraph("85.00% – 100.00%", cell_bold),
+            Paragraph("A", cell_bold),
+            Paragraph("Distinction", cell_style),
+            Paragraph("Demonstrates exceptional mastery, thorough comprehension & retention", cell_style),
+        ],
+        [
+            Paragraph("70.00% – 84.99%", cell_bold),
+            Paragraph("B", cell_bold),
+            Paragraph("Very Good", cell_style),
+            Paragraph("Strong competence, sound knowledge & consistent performance across topics", cell_style),
+        ],
+        [
+            Paragraph("60.00% – 69.99%", cell_bold),
+            Paragraph("C", cell_bold),
+            Paragraph("Credit", cell_style),
+            Paragraph("Satisfactory understanding of core concepts; minor refinement recommended", cell_style),
+        ],
+        [
+            Paragraph("50.00% – 59.99%", cell_bold),
+            Paragraph("D", cell_bold),
+            Paragraph("Pass", cell_style),
+            Paragraph("Attained minimum passing threshold; regular revision and practice advised", cell_style),
+        ],
+        [
+            Paragraph("Below 50.00%", cell_status_fail),
+            Paragraph("F", cell_status_fail),
+            Paragraph("Fail", cell_status_fail),
+            Paragraph("Did not attain passing threshold (Failed). Re-evaluation or remedial study required", cell_status_fail),
+        ],
+    ]
+    scale_table = Table(scale_data, colWidths=[120, 50, 95, 275])
+    scale_table.setStyle(
+        TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), navy_dark),
+            ("BOX", (0, 0), (-1, -1), 0.75, border_color),
+            ("INNERGRID", (0, 0), (-1, -1), 0.5, border_color),
+            ("ALIGN", (1, 1), (1, -1), "CENTER"),
+            ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -2), [colors.white, light_bg]),
+            ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#fef2f2")),
+        ])
+    )
+    story.append(scale_table)
+    story.append(Spacer(1, 16))
 
     # Official Seal and Signature Lines
     sig_data = [

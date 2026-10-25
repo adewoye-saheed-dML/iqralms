@@ -1031,6 +1031,10 @@ class AcademyLearningMaterialListCreateView(AcademyScopedView, generics.ListCrea
 
     def get_queryset(self):
         from django.db.models import Q
+        from .services import ensure_default_quran_mushaf
+
+        ensure_default_quran_mushaf(self.organization)
+
         qs = LearningMaterial.objects.filter(
             organization=self.organization
         ).select_related("track", "level", "uploaded_by")
@@ -1109,7 +1113,24 @@ class AcademyLearningMaterialDetailView(AcademyScopedView, generics.RetrieveUpda
             organization=self.organization
         ).select_related("track", "level", "uploaded_by")
 
+    def perform_update(self, serializer):
+        from rest_framework.exceptions import ValidationError
+        from .services import DEFAULT_QURAN_MUSHAF_IDENTIFIER
+
+        if self.get_object().content_text == DEFAULT_QURAN_MUSHAF_IDENTIFIER:
+            raise ValidationError({
+                "detail": "The Noble Quran Mushaf is the sacred, unalterable word of Allah and cannot be edited."
+            })
+        serializer.save()
+
     def perform_destroy(self, instance):
+        from rest_framework.exceptions import ValidationError
+        from .services import DEFAULT_QURAN_MUSHAF_IDENTIFIER
+
+        if instance.content_text == DEFAULT_QURAN_MUSHAF_IDENTIFIER:
+            raise ValidationError({
+                "detail": "The default Quran Mushaf is the foundational teaching text of the academy and cannot be removed."
+            })
         if instance.file:
             instance.file.delete(save=False)
         instance.delete()
