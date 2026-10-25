@@ -109,6 +109,7 @@ ALLOWED_HOSTS = env_list(
         []
         if PRODUCTION
         else [
+            "iqralms.onrender.com",
             "localhost",
             "127.0.0.1",
             "[::1]",
@@ -611,7 +612,7 @@ PAYSTACK_PUBLIC_KEY = env_str("PAYSTACK_PUBLIC_KEY", default="")
 PAYSTACK_PLAN_CODE = env_str("PAYSTACK_PLAN_CODE", default="PLN_monthly_sub")
 
 # --- Billing & Subscriptions (Phase 9) ---------------------------------------
-USD_DISPLAY_RATE = Decimal(env_str("USD_DISPLAY_RATE", default="750.00"))
+USD_DISPLAY_RATE = Decimal(env_str("USD_DISPLAY_RATE", default=""))
 PAYSTACK_STARTER_PLAN_CODE = env_str(
     "PAYSTACK_STARTER_PLAN_CODE", default="PLN_starter_tier"
 )
