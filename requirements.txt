@@ -28,3 +28,5 @@ uritemplate==4.2.0
 urllib3==2.8.0
 openpyxl
 reportlab==5.1.0
+gunicorn==23.0.0
+
