@@ -260,6 +260,12 @@ class AssignmentQuestionsAndReportCardTests(APITestCase):
         self.assertIsNotNone(tajweed_subj)
         self.assertEqual(tajweed_subj["grade"], "A")
         self.assertEqual(tajweed_subj["percentage"], 85.0)
+        self.assertIn("grading_scale", res.data)
+        grades = [g["grade"] for g in res.data["grading_scale"]]
+        self.assertEqual(grades, ["A", "B", "C", "D", "F"])
+        fail_tier = next(g for g in res.data["grading_scale"] if g["grade"] == "F")
+        self.assertEqual(fail_tier["description"], "Fail")
+        self.assertEqual(fail_tier["range"], "Below 50.00%")
 
         # 2. Parent of minor student downloads the PDF report card
         self.client.force_authenticate(user=self.parent)

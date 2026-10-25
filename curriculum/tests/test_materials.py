@@ -80,11 +80,15 @@ class LearningMaterialAPITests(APITestCase):
             uploaded_by=self.owner,
         )
 
-        # Student listing materials
+        # Student listing materials (includes default academy Quran Mushaf + 2 custom materials)
         self.client.force_authenticate(user=self.student)
         response = self.client.get(self.url)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(len(response.data), 2)
+        self.assertEqual(len(response.data), 3)
+        all_titles = [item["title"] for item in response.data]
+        self.assertIn("The Holy Quran Mushaf (المصحف الشريف)", all_titles)
+        self.assertIn("General Academy Syllabus", all_titles)
+        self.assertIn("Qaida Lesson 1", all_titles)
 
         # Student filtering by level
         response = self.client.get(f"{self.url}?level_id={self.level1.pk}")
@@ -92,6 +96,30 @@ class LearningMaterialAPITests(APITestCase):
         titles = [item["title"] for item in response.data]
         self.assertIn("Qaida Lesson 1", titles)
         self.assertIn("General Academy Syllabus", titles)
+        self.assertIn("The Holy Quran Mushaf (المصحف الشريف)", titles)
+
+    def test_default_quran_mushaf_is_seeded_and_protected_from_deletion(self):
+        self.client.force_authenticate(user=self.owner)
+        res = self.client.get(self.url)
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        mushaf = next((m for m in res.data if m["content_text"] == "quran-mushaf-complete"), None)
+        self.assertIsNotNone(mushaf)
+        self.assertEqual(mushaf["title"], "The Holy Quran Mushaf (المصحف الشريف)")
+        self.assertEqual(mushaf["material_type"], MaterialType.BOOK)
+
+        # Attempting to delete the default Quran Mushaf is rejected
+        detail_url = reverse(
+            "curriculum:academy-material-detail",
+            kwargs={"organization_pk": self.organization.pk, "pk": mushaf["id"]},
+        )
+        del_res = self.client.delete(detail_url)
+        self.assertEqual(del_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("foundational teaching text", str(del_res.data))
+
+        # Attempting to edit the Holy Quran Mushaf is rejected (unalterable scripture)
+        edit_res = self.client.patch(detail_url, {"title": "Edited Quran"}, format="json")
+        self.assertEqual(edit_res.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("unalterable word of Allah", str(edit_res.data))
 
     def test_student_cannot_upload_materials(self):
         self.client.force_authenticate(user=self.student)
