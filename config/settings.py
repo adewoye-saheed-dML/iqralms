@@ -109,7 +109,6 @@ ALLOWED_HOSTS = env_list(
         []
         if PRODUCTION
         else [
-            "iqralms.onrender.com",
             "localhost",
             "127.0.0.1",
             "[::1]",
