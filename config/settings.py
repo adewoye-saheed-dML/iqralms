@@ -604,6 +604,8 @@ DEFAULT_FROM_EMAIL = env_str(
     "DEFAULT_FROM_EMAIL",
     default="notifications@quranacademy.local",
 )
+GMAIL_RELAY_URL = env_str("GMAIL_RELAY_URL", default="")
+GMAIL_RELAY_SECRET = env_str("GMAIL_RELAY_SECRET", default="")
 
 # --- Paystack (Phase 9) -----------------------------------------------------
 PAYSTACK_SECRET_KEY = env_str("PAYSTACK_SECRET_KEY", default="")
