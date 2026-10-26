@@ -78,4 +78,3 @@ jobs:
         env:
           DATABASE_URL: postgres://quran:quran_ci_password@localhost:5432/quran_test
           DJANGO_DEBUG: "1"
-
