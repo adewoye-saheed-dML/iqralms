@@ -154,6 +154,7 @@ INSTALLED_APPS = [
     "drf_spectacular",
     "corsheaders",
     "storages",
+     "anymail",
     # Local
     "accounts",
     "curriculum",
@@ -594,18 +595,24 @@ EMAIL_BACKEND = env_str(
     "EMAIL_BACKEND",
     default="django.core.mail.backends.console.EmailBackend",
 )
+
 EMAIL_HOST = env_str("EMAIL_HOST", default="localhost")
-EMAIL_PORT = env_int("EMAIL_PORT", default=587)
-EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS", default=True)
-EMAIL_USE_SSL = env_bool("EMAIL_USE_SSL", default=False)
+EMAIL_PORT = env_int("EMAIL_PORT", default=465)
+EMAIL_USE_TLS = env_bool("EMAIL_USE_TLS", default=False)
+EMAIL_USE_SSL = env_bool("EMAIL_USE_SSL", default=True)
 EMAIL_HOST_USER = env_str("EMAIL_HOST_USER", default="")
 EMAIL_HOST_PASSWORD = env_str("EMAIL_HOST_PASSWORD", default="")
+
 DEFAULT_FROM_EMAIL = env_str(
     "DEFAULT_FROM_EMAIL",
     default="notifications@quranacademy.local",
 )
 GMAIL_RELAY_URL = env_str("GMAIL_RELAY_URL", default="")
 GMAIL_RELAY_SECRET = env_str("GMAIL_RELAY_SECRET", default="")
+
+ANYMAIL = {
+    "RESEND_API_KEY": env_str("RESEND_API_KEY", default=""),
+}
 
 # --- Paystack (Phase 9) -----------------------------------------------------
 PAYSTACK_SECRET_KEY = env_str("PAYSTACK_SECRET_KEY", default="")
