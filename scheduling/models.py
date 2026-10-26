@@ -1313,24 +1313,18 @@ class Booking(models.Model):
                 except Exception:
                     pass
 
-                platform_provider = getattr(settings, "VIDEO_PROVIDER", "")
-                provider_name = (
-                    platform_provider
-                    or (org.video_provider if org and getattr(org, "video_provider", None) else None)
-                    or (platform_config.video_provider if platform_config else None)
-                    or getattr(settings, "DEFAULT_VIDEO_PROVIDER", "daily")
+                jitsi_domain = (
+                    (platform_config.jitsi_domain if platform_config else None)
+                    or getattr(settings, "JITSI_DOMAIN", "meet.jit.si")
                 )
                 # Idempotency key based on organization and booking identity
                 identity = f"org_{org.pk if org else 0}_booking_{self.pk}"
                 meeting = create_meeting(
-                    provider_name,
+                    "jitsi",
                     identity,
-                    jitsi_domain=platform_config.jitsi_domain if platform_config else getattr(settings, "JITSI_DOMAIN", "meet.jit.si"),
-                    daily_domain=platform_config.daily_domain if platform_config else getattr(settings, "DAILY_DOMAIN", "iqralms.daily.co"),
-                    daily_api_key=platform_config.daily_api_key if (platform_config and platform_config.daily_api_key) else getattr(settings, "DAILY_API_KEY", ""),
-                    recording_enabled=platform_config.daily_enable_recording if platform_config else getattr(settings, "DAILY_ENABLE_RECORDING", True),
+                    jitsi_domain=jitsi_domain,
                 )
-                self.video_provider = meeting.provider
+                self.video_provider = "jitsi"
                 self.video_provider_meeting_id = meeting.provider_meeting_id
                 self.video_join_url = meeting.join_url
                 type(self).objects.filter(pk=self.pk).update(

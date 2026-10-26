@@ -693,16 +693,9 @@ class PlatformAdminVideoProviderView(APIView):
         total_recordings = ClassSessionRecording.objects.count()
 
         return {
-            "video_provider": config.video_provider,
-            "video_provider_display": (
-                "Daily.co (In-App Video & Cloud Recording)"
-                if config.video_provider == "daily"
-                else "Jitsi Meet (Self-Hosted VPS / Open-Source)"
-            ),
+            "video_provider": "jitsi",
+            "video_provider_display": "Jitsi Meet (Self-Hosted VPS / Open-Source)",
             "jitsi_domain": config.jitsi_domain,
-            "daily_domain": config.daily_domain,
-            "daily_api_key_configured": bool(config.daily_api_key or getattr(settings, "DAILY_API_KEY", "")),
-            "daily_enable_recording": config.daily_enable_recording,
             "active_classroom_sessions_count": active_sessions,
             "total_recorded_sessions_count": total_recordings,
             "updated_at": config.updated_at,
@@ -724,12 +717,6 @@ class PlatformAdminVideoProviderView(APIView):
         config.video_provider = data["video_provider"]
         if "jitsi_domain" in data and data["jitsi_domain"]:
             config.jitsi_domain = data["jitsi_domain"].strip()
-        if "daily_domain" in data and data["daily_domain"]:
-            config.daily_domain = data["daily_domain"].strip()
-        if "daily_api_key" in data and data["daily_api_key"]:
-            config.daily_api_key = data["daily_api_key"].strip()
-        if "daily_enable_recording" in data:
-            config.daily_enable_recording = data["daily_enable_recording"]
 
         config.updated_by = request.user
         config.save()
@@ -744,7 +731,6 @@ class PlatformAdminVideoProviderView(APIView):
                 metadata={
                     "video_provider": config.video_provider,
                     "jitsi_domain": config.jitsi_domain,
-                    "daily_enable_recording": config.daily_enable_recording,
                 },
             )
         except Exception:

@@ -718,6 +718,43 @@ paths:
           description: Permission denied
         '404':
           description: Assignment or resource file not found
+  /api/assessment/organizations/{organization_pk}/assignments/submissions/{sub_pk}/answers/{ans_pk}/audio/:
+    get:
+      operationId: assessment_organizations_assignments_submissions_answers_audio_retrieve
+      description: GET /api/assessment/organizations/<org_pk>/assignments/submissions/<sub_pk>/answers/<ans_pk>/audio/
+      parameters:
+      - in: path
+        name: ans_pk
+        schema:
+          type: integer
+        required: true
+      - in: path
+        name: organization_pk
+        schema:
+          type: integer
+        required: true
+      - in: path
+        name: sub_pk
+        schema:
+          type: integer
+        required: true
+      tags:
+      - assessment
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: string
+                format: binary
+          description: Assignment answer audio stream / download
+        '403':
+          description: Permission denied
+        '404':
+          description: Submission or audio not found
   /api/assessment/organizations/{organization_pk}/bookings/{booking_id}/:
     post:
       operationId: assessment_organizations_bookings_create
@@ -1797,6 +1834,47 @@ paths:
       responses:
         '204':
           description: Question deleted
+  /api/assessment/organizations/{organization_pk}/sessional-exams/{id}/review/:
+    post:
+      operationId: assessment_organizations_sessional_exams_review_create
+      description: |-
+        POST /api/assessment/organizations/{org_id}/sessional-exams/{pk}/review/
+        Academy owner or admin reviews an exam set by a teacher and approves (publishes) or requests changes.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      - in: path
+        name: organization_pk
+        schema:
+          type: integer
+        required: true
+      tags:
+      - assessment
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SessionalExamReview'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/SessionalExamReview'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/SessionalExamReview'
+        required: true
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionalExam'
+          description: ''
   /api/assessment/organizations/{organization_pk}/sessional-exams/{id}/submissions/:
     get:
       operationId: assessment_organizations_sessional_exams_submissions_list
@@ -1827,6 +1905,51 @@ paths:
                 items:
                   $ref: '#/components/schemas/SessionalExamSubmission'
           description: ''
+  /api/assessment/organizations/{organization_pk}/sessional-exams/{id}/submissions/{submission_pk}/answers/{answer_pk}/audio/:
+    get:
+      operationId: assessment_organizations_sessional_exams_submissions_answers_audio_retrieve
+      description: |-
+        GET /api/assessment/organizations/{org_id}/sessional-exams/{pk}/submissions/{submission_pk}/answers/{answer_pk}/audio/
+        Stream or download audio recording for an exam question answer.
+      parameters:
+      - in: path
+        name: answer_pk
+        schema:
+          type: integer
+        required: true
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      - in: path
+        name: organization_pk
+        schema:
+          type: integer
+        required: true
+      - in: path
+        name: submission_pk
+        schema:
+          type: integer
+        required: true
+      tags:
+      - assessment
+      security:
+      - queryParamTokenAuth: []
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: string
+                format: binary
+          description: Sessional exam answer audio stream / download
+        '403':
+          description: Permission denied
+        '404':
+          description: Exam, submission, or audio not found
   /api/assessment/organizations/{organization_pk}/sessional-exams/{id}/submissions/{submission_pk}/grade/:
     post:
       operationId: assessment_organizations_sessional_exams_submissions_grade_create
@@ -2119,6 +2242,68 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/FamilyProgressSnapshot'
+          description: ''
+  /api/assessment/organizations/{organization_pk}/students/{student_pk}/report-card/:
+    get:
+      operationId: assessment_organizations_students_report_card_retrieve
+      description: |-
+        GET /api/assessment/organizations/<org_pk>/students/<student_pk>/report-card/
+
+        Provides official multi-subject academic sessional report card and
+        downloadable branded PDF for students and parents of minor wards.
+      parameters:
+      - in: path
+        name: organization_pk
+        schema:
+          type: integer
+        required: true
+      - in: path
+        name: student_pk
+        schema:
+          type: integer
+        required: true
+      tags:
+      - assessment
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionalReportCard'
+          description: ''
+  /api/assessment/organizations/{organization_pk}/students/{student_pk}/report-card/download/:
+    get:
+      operationId: assessment_organizations_students_report_card_download_retrieve
+      description: |-
+        GET /api/assessment/organizations/<org_pk>/students/<student_pk>/report-card/
+
+        Provides official multi-subject academic sessional report card and
+        downloadable branded PDF for students and parents of minor wards.
+      parameters:
+      - in: path
+        name: organization_pk
+        schema:
+          type: integer
+        required: true
+      - in: path
+        name: student_pk
+        schema:
+          type: integer
+        required: true
+      tags:
+      - assessment
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionalReportCard'
           description: ''
   /api/assessment/organizations/{organization_pk}/submissions/:
     get:
@@ -2661,6 +2846,31 @@ paths:
                 items:
                   $ref: '#/components/schemas/TierDisplay'
           description: ''
+  /api/billing/webhook/:
+    post:
+      operationId: billing_webhook_create
+      description: Webhook endpoint for Paystack platform subscription events (delegates
+        to UnifiedPaystackWebhookView).
+      summary: Paystack platform subscription webhook endpoint
+      tags:
+      - billing
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PaystackWebhookPayload'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PaystackWebhookPayload'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PaystackWebhookPayload'
+        required: true
+      security:
+      - {}
+      responses:
+        '200':
+          description: Webhook event processed or acknowledged.
   /api/curriculum/organizations/{organization_pk}/levels/:
     get:
       operationId: curriculum_organizations_levels_list
@@ -5167,7 +5377,7 @@ paths:
   /api/payments/webhook/:
     post:
       operationId: payments_webhook_create
-      description: Unified webhook endpoint for all Paystack events.
+      description: Webhook endpoint for Paystack tuition payments (delegates to UnifiedPaystackWebhookView).
       summary: Unified Paystack webhook endpoint
       tags:
       - payments
@@ -5263,6 +5473,17 @@ paths:
         required: true
       tags:
       - payouts
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PayoutFinalize'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PayoutFinalize'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PayoutFinalize'
       security:
       - tokenAuth: []
       - cookieAuth: []
@@ -5273,6 +5494,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/TeacherPayout'
           description: Finalized. The record is now immutable.
+        '400':
+          description: Invalid finalize parameters.
         '403':
           description: Not an organization owner or administrator.
         '404':
@@ -5837,6 +6060,52 @@ paths:
           description: Subscription updated successfully.
         '404':
           description: Academy not found.
+  /api/platform-admin/video-provider/:
+    get:
+      operationId: platform_admin_video_provider_retrieve
+      description: Retrieve or update platform-wide live classroom video provider
+        settings.
+      summary: Platform Video Classroom Provider Configuration
+      tags:
+      - platform-admin
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformVideoConfig'
+          description: ''
+    post:
+      operationId: platform_admin_video_provider_create
+      description: Retrieve or update platform-wide live classroom video provider
+        settings.
+      summary: Platform Video Classroom Provider Configuration
+      tags:
+      - platform-admin
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlatformVideoConfig'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PlatformVideoConfig'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PlatformVideoConfig'
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformVideoConfig'
+          description: ''
   /api/pricing/children/{student_id}/active/:
     get:
       operationId: pricing_children_active_retrieve
@@ -7662,6 +7931,129 @@ components:
         request_resubmission:
           type: boolean
           default: false
+        question_grades:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+    AssignmentQuestion:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        assignment_id:
+          type: integer
+          readOnly: true
+        question_number:
+          type: integer
+          maximum: 2147483647
+          minimum: 1
+        question_text:
+          type: string
+          description: The prompt, recitation instruction, or question text
+        marks_allotted:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,3}(?:\.\d{0,2})?$
+          description: Mark allotted to this question (e.g. 10.00, 20.00)
+        question_type:
+          $ref: '#/components/schemas/QuestionTypeEnum'
+        surah_number:
+          type: integer
+          maximum: 114
+          minimum: 1
+          nullable: true
+          description: Optional Quran Surah number (1-114)
+        ayah_start:
+          type: integer
+          maximum: 2147483647
+          minimum: 1
+          nullable: true
+          description: Optional starting Ayah number
+        ayah_end:
+          type: integer
+          maximum: 2147483647
+          minimum: 1
+          nullable: true
+          description: Optional ending Ayah number
+        model_answer:
+          type: string
+          description: Optional grading guide, sample recitation standard, or model
+            answer
+        options:
+          description: 'List of choices for objective questions, e.g. [{''id'': ''A'',
+            ''text'': ''Idghaam''}, {''id'': ''B'', ''text'': ''Ikhfa''}]'
+        correct_answer:
+          type: string
+          description: Correct option key or answer text for objective questions
+          maxLength: 255
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+      required:
+      - assignment_id
+      - created_at
+      - id
+      - question_text
+    AssignmentQuestionAnswer:
+      type: object
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        question_id:
+          type: integer
+          readOnly: true
+        question_number:
+          type: integer
+          readOnly: true
+        question_text:
+          type: string
+          readOnly: true
+        question_type:
+          type: string
+          readOnly: true
+        marks_allotted:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,3}(?:\.\d{0,2})?$
+          readOnly: true
+        options:
+          readOnly: true
+        selected_option:
+          type: string
+          description: Selected option key or text for objective questions
+          maxLength: 255
+        written_response:
+          type: string
+        audio_recording:
+          type: string
+          nullable: true
+          readOnly: true
+        audio_recording_url:
+          type: string
+          nullable: true
+          readOnly: true
+        marks_awarded:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,3}(?:\.\d{0,2})?$
+          nullable: true
+          description: Marks awarded by teacher out of question.marks_allotted
+        teacher_comment:
+          type: string
+      required:
+      - audio_recording
+      - audio_recording_url
+      - id
+      - marks_allotted
+      - options
+      - question_id
+      - question_number
+      - question_text
+      - question_type
     AssignmentSubmission:
       type: object
       properties:
@@ -7732,6 +8124,11 @@ components:
           readOnly: true
           description: 'Snapshot of criteria scores: [{criterion_id, criterion_name,
             score, comment}]'
+        question_answers:
+          type: array
+          items:
+            $ref: '#/components/schemas/AssignmentQuestionAnswer'
+          readOnly: true
       required:
       - assignment
       - assignment_title
@@ -7743,6 +8140,7 @@ components:
       - graded_by
       - id
       - max_score
+      - question_answers
       - rubric_scores
       - score
       - status
@@ -8606,6 +9004,8 @@ components:
       - teacher_invitation
       - student_availability_updated
       - schedule_agreement_response
+      - payout_disbursed
+      - payout_disputed
       type: string
       description: |-
         * `booking_confirmed` - Booking Confirmed
@@ -8615,6 +9015,8 @@ components:
         * `teacher_invitation` - Teacher Invitation
         * `student_availability_updated` - Student Availability Updated
         * `schedule_agreement_response` - Schedule Agreement Response
+        * `payout_disbursed` - Payout Disbursed
+        * `payout_disputed` - Payout Disputed
     ExamQuestionAnswer:
       type: object
       description: Read representation of student answer and teacher mark awarded.
@@ -8648,12 +9050,21 @@ components:
         ayah_end:
           type: integer
           readOnly: true
+        options:
+          readOnly: true
+        selected_option:
+          type: string
+          description: Selected option key or text for objective questions
+          maxLength: 255
+        correct_answer:
+          type: string
+          readOnly: true
         written_response:
           type: string
         audio_recording:
           type: string
-          format: uri
           nullable: true
+          readOnly: true
         audio_recording_url:
           type: string
           nullable: true
@@ -8667,11 +9078,14 @@ components:
         teacher_comment:
           type: string
       required:
+      - audio_recording
       - audio_recording_url
       - ayah_end
       - ayah_start
+      - correct_answer
       - id
       - marks_allotted
+      - options
       - question_id
       - question_number
       - question_text
@@ -9847,6 +10261,24 @@ components:
         status_display:
           type: string
           readOnly: true
+        payment_method:
+          type: string
+          readOnly: true
+          description: e.g. bank_transfer, cash, manual_transfer, cheque
+        payment_reference:
+          type: string
+          readOnly: true
+          description: Bank transfer reference, transaction ID, or receipt number.
+        payment_proof_url:
+          type: string
+          format: uri
+          readOnly: true
+          description: Link or URL to uploaded payment receipt or transfer proof.
+        payment_notes:
+          type: string
+          readOnly: true
+          description: Owner's transfer details or evidence notes forwarded to the
+            teacher.
         confirmation_status:
           allOf:
           - $ref: '#/components/schemas/ConfirmationStatusEnum'
@@ -9894,6 +10326,10 @@ components:
       - finalized_at
       - id
       - minutes_paid
+      - payment_method
+      - payment_notes
+      - payment_proof_url
+      - payment_reference
       - rate_used
       - status
       - status_display
@@ -9947,6 +10383,8 @@ components:
             * `teacher_invitation` - Teacher Invitation
             * `student_availability_updated` - Student Availability Updated
             * `schedule_agreement_response` - Schedule Agreement Response
+            * `payout_disbursed` - Payout Disbursed
+            * `payout_disputed` - Payout Disputed
         event_type_display:
           type: string
           readOnly: true
@@ -10166,6 +10604,13 @@ components:
           description: Operating currency for tuition and billing (e.g. USD, EUR,
             GBP, NGN).
           maxLength: 3
+        video_provider:
+          allOf:
+          - $ref: '#/components/schemas/OrganizationVideoProviderEnum'
+          description: |-
+            The preferred video provider for this academy.
+
+            * `jitsi` - Jitsi
         paystack_subaccount_code:
           type: string
           readOnly: true
@@ -10640,6 +11085,11 @@ components:
       required:
       - max_weekly_hours
       - user
+    OrganizationVideoProviderEnum:
+      enum:
+      - jitsi
+      type: string
+      description: '* `jitsi` - Jitsi'
     OverlappingWindow:
       type: object
       properties:
@@ -10901,6 +11351,13 @@ components:
           description: Operating currency for tuition and billing (e.g. USD, EUR,
             GBP, NGN).
           maxLength: 3
+        video_provider:
+          allOf:
+          - $ref: '#/components/schemas/OrganizationVideoProviderEnum'
+          description: |-
+            The preferred video provider for this academy.
+
+            * `jitsi` - Jitsi
         paystack_subaccount_code:
           type: string
           readOnly: true
@@ -11065,6 +11522,26 @@ components:
         created_by_name:
           type: string
           readOnly: true
+        reviewed_by:
+          type: integer
+          readOnly: true
+          nullable: true
+          description: Academy owner or admin who reviewed and approved/rejected the
+            exam.
+        reviewed_by_name:
+          type: string
+          readOnly: true
+          nullable: true
+        reviewed_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+        review_comments:
+          type: string
+          readOnly: true
+          description: Review feedback or change requests provided by the academy
+            owner/admin.
         question_count:
           type: integer
           readOnly: true
@@ -11128,6 +11605,13 @@ components:
           minimum: 1
           nullable: true
           description: Optional ending Ayah number
+        options:
+          description: 'List of choices for objective questions, e.g. [{''id'': ''A'',
+            ''text'': ''Idghaam''}, {''id'': ''B'', ''text'': ''Ikhfa''}]'
+        correct_answer:
+          type: string
+          description: Correct option key or answer text for objective questions
+          maxLength: 255
         model_answer:
           type: string
           description: Optional grading guide, sample recitation standard, or model
@@ -11195,6 +11679,12 @@ components:
           type: string
           format: uri
           nullable: true
+        questions:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+          writeOnly: true
     PatchedStudentEnrollmentUpdate:
       type: object
       description: Updating a student's enrollment status.
@@ -11322,6 +11812,55 @@ components:
         teacher_id:
           type: integer
           nullable: true
+        payment_method:
+          type: string
+          default: bank_transfer
+          maxLength: 32
+        payment_reference:
+          type: string
+          default: ''
+          maxLength: 128
+        payment_proof_url:
+          oneOf:
+          - type: string
+            format: uri
+            default: ''
+            maxLength: 1024
+          - type: string
+            maxLength: 0
+        payment_notes:
+          type: string
+          default: ''
+          maxLength: 2000
+    PayoutFinalize:
+      type: object
+      description: Owner marks payout as paid / finalized, optionally providing payment
+        reference and evidence.
+      properties:
+        payment_method:
+          type: string
+          default: bank_transfer
+          maxLength: 32
+        payment_reference:
+          type: string
+          default: ''
+          description: Bank transfer reference, transaction ID, or receipt number.
+          maxLength: 128
+        payment_proof_url:
+          description: Link or URL to uploaded payment receipt or transfer proof.
+          oneOf:
+          - type: string
+            format: uri
+            default: ''
+            maxLength: 1024
+          - type: string
+            maxLength: 0
+        payment_notes:
+          type: string
+          default: ''
+          description: Owner's transfer details or evidence notes forwarded to the
+            teacher.
+          maxLength: 2000
     PayoutGenerate:
       type: object
       description: |-
@@ -11845,6 +12384,50 @@ components:
       - student_cap
       - tier
       - updated_at
+    PlatformVideoConfig:
+      type: object
+      description: Serializer for platform-wide live video classroom provider configuration.
+      properties:
+        video_provider:
+          allOf:
+          - $ref: '#/components/schemas/PlatformVideoConfigVideoProviderEnum'
+          default: jitsi
+          description: |-
+            Active video provider across all academies (jitsi).
+
+            * `jitsi` - jitsi
+        video_provider_display:
+          type: string
+          readOnly: true
+        jitsi_domain:
+          type: string
+          default: meet.jit.si
+          description: Custom Jitsi VPS domain, e.g. meet.yourvps.com
+          maxLength: 255
+        active_classroom_sessions_count:
+          type: integer
+          readOnly: true
+        total_recorded_sessions_count:
+          type: integer
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_by:
+          type: string
+          readOnly: true
+      required:
+      - active_classroom_sessions_count
+      - total_recorded_sessions_count
+      - updated_at
+      - updated_by
+      - video_provider_display
+    PlatformVideoConfigVideoProviderEnum:
+      enum:
+      - jitsi
+      type: string
+      description: '* `jitsi` - jitsi'
     PricingAgreement:
       type: object
       description: |-
@@ -12119,12 +12702,14 @@ components:
     QuestionTypeEnum:
       enum:
       - oral_recitation
+      - objective
       - written
       - tajweed_rules
       - memorization
       type: string
       description: |-
         * `oral_recitation` - Oral Recitation
+        * `objective` - Multiple Choice / Objective
         * `written` - Written Answer
         * `tajweed_rules` - Tajweed Rules / Theory
         * `memorization` - Hifz / Memorization
@@ -12215,6 +12800,69 @@ components:
       - role
       - timezone
       - username
+    ReportCardSubjectScore:
+      type: object
+      properties:
+        track_id:
+          type: integer
+        track_name:
+          type: string
+        level_id:
+          type: integer
+          nullable: true
+        level_name:
+          type: string
+          nullable: true
+        teacher_name:
+          type: string
+          nullable: true
+        exam_id:
+          type: integer
+          nullable: true
+        exam_title:
+          type: string
+          nullable: true
+        academic_session:
+          type: string
+        marks_obtained:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,4}(?:\.\d{0,2})?$
+        total_marks:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,4}(?:\.\d{0,2})?$
+        percentage:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,3}(?:\.\d{0,2})?$
+        grade:
+          type: string
+        passed:
+          type: boolean
+        general_feedback:
+          type: string
+        questions_breakdown:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+      required:
+      - academic_session
+      - exam_id
+      - exam_title
+      - general_feedback
+      - grade
+      - level_id
+      - level_name
+      - marks_obtained
+      - passed
+      - percentage
+      - questions_breakdown
+      - teacher_name
+      - total_marks
+      - track_id
+      - track_name
     RestAuthDetail:
       type: object
       properties:
@@ -12436,6 +13084,26 @@ components:
         created_by_name:
           type: string
           readOnly: true
+        reviewed_by:
+          type: integer
+          readOnly: true
+          nullable: true
+          description: Academy owner or admin who reviewed and approved/rejected the
+            exam.
+        reviewed_by_name:
+          type: string
+          readOnly: true
+          nullable: true
+        reviewed_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+        review_comments:
+          type: string
+          readOnly: true
+          description: Review feedback or change requests provided by the academy
+            owner/admin.
         question_count:
           type: integer
           readOnly: true
@@ -12468,6 +13136,10 @@ components:
       - organization_id
       - question_count
       - questions
+      - review_comments
+      - reviewed_at
+      - reviewed_by
+      - reviewed_by_name
       - title
       - track_name
       - updated_at
@@ -12587,6 +13259,13 @@ components:
           minimum: 1
           nullable: true
           description: Optional ending Ayah number
+        options:
+          description: 'List of choices for objective questions, e.g. [{''id'': ''A'',
+            ''text'': ''Idghaam''}, {''id'': ''B'', ''text'': ''Ikhfa''}]'
+        correct_answer:
+          type: string
+          description: Correct option key or answer text for objective questions
+          maxLength: 255
         model_answer:
           type: string
           description: Optional grading guide, sample recitation standard, or model
@@ -12637,6 +13316,13 @@ components:
           minimum: 1
           nullable: true
           description: Optional ending Ayah number
+        options:
+          description: 'List of choices for objective questions, e.g. [{''id'': ''A'',
+            ''text'': ''Idghaam''}, {''id'': ''B'', ''text'': ''Ikhfa''}]'
+        correct_answer:
+          type: string
+          description: Correct option key or answer text for objective questions
+          maxLength: 255
         model_answer:
           type: string
           description: Optional grading guide, sample recitation standard, or model
@@ -12644,15 +13330,39 @@ components:
       required:
       - marks_allotted
       - question_text
+    SessionalExamReview:
+      type: object
+      description: Payload for academy owner/admin to approve or reject an exam set
+        by a teacher.
+      properties:
+        action:
+          $ref: '#/components/schemas/SessionalExamReviewActionEnum'
+        review_comments:
+          type: string
+          default: ''
+      required:
+      - action
+    SessionalExamReviewActionEnum:
+      enum:
+      - approve
+      - reject
+      type: string
+      description: |-
+        * `approve` - approve
+        * `reject` - reject
     SessionalExamStatusEnum:
       enum:
       - draft
+      - pending_approval
       - published
+      - rejected
       - closed
       type: string
       description: |-
         * `draft` - Draft
+        * `pending_approval` - Pending Owner Approval
         * `published` - Published
+        * `rejected` - Changes Requested
         * `closed` - Closed
     SessionalExamSubmission:
       type: object
@@ -12749,12 +13459,48 @@ components:
             $ref: '#/components/schemas/SingleQuestionAnswerSubmit'
       required:
       - answers
+    SessionalReportCard:
+      type: object
+      properties:
+        student:
+          type: object
+          additionalProperties: {}
+        organization:
+          type: object
+          additionalProperties: {}
+        academic_session:
+          type: string
+        subjects:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReportCardSubjectScore'
+        summary:
+          type: object
+          additionalProperties: {}
+        grading_scale:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+        issued_at:
+          type: string
+          format: date-time
+      required:
+      - academic_session
+      - issued_at
+      - organization
+      - student
+      - subjects
+      - summary
     SingleQuestionAnswerSubmit:
       type: object
       properties:
         question_id:
           type: integer
         written_response:
+          type: string
+          default: ''
+        selected_option:
           type: string
           default: ''
         audio_recording:
@@ -12926,6 +13672,11 @@ components:
         max_score:
           type: integer
           readOnly: true
+        computed_total_marks:
+          type: string
+          format: decimal
+          pattern: ^-?\d{0,4}(?:\.\d{0,2})?$
+          readOnly: true
         rubric:
           type: integer
           readOnly: true
@@ -12954,11 +13705,20 @@ components:
         my_submission:
           type: string
           readOnly: true
+        questions:
+          type: array
+          items:
+            $ref: '#/components/schemas/AssignmentQuestion'
+          readOnly: true
+        question_count:
+          type: integer
+          readOnly: true
       required:
       - assigned_student
       - assigned_student_name
       - ayah_end
       - ayah_start
+      - computed_total_marks
       - created_at
       - created_by
       - description
@@ -12969,6 +13729,8 @@ components:
       - max_score
       - my_submission
       - pending_submissions_count
+      - question_count
+      - questions
       - resource_file
       - rubric
       - submission_type
@@ -13037,6 +13799,12 @@ components:
           type: string
           format: uri
           nullable: true
+        questions:
+          type: array
+          items:
+            type: object
+            additionalProperties: {}
+          writeOnly: true
       required:
       - title
     StudentAvailability:
@@ -13709,6 +14477,8 @@ components:
           $ref: '#/components/schemas/CurrencyEnum'
         callback_url:
           type: string
+        tz:
+          type: string
       required:
       - organization_id
     SubscribeRequestTierEnum:
@@ -13910,6 +14680,9 @@ components:
           type: string
         video_service:
           type: string
+        video_provider:
+          type: string
+          default: jitsi
         environment:
           type: string
       required:
@@ -14065,6 +14838,24 @@ components:
         status_display:
           type: string
           readOnly: true
+        payment_method:
+          type: string
+          readOnly: true
+          description: e.g. bank_transfer, cash, manual_transfer, cheque
+        payment_reference:
+          type: string
+          readOnly: true
+          description: Bank transfer reference, transaction ID, or receipt number.
+        payment_proof_url:
+          type: string
+          format: uri
+          readOnly: true
+          description: Link or URL to uploaded payment receipt or transfer proof.
+        payment_notes:
+          type: string
+          readOnly: true
+          description: Owner's transfer details or evidence notes forwarded to the
+            teacher.
         confirmation_status:
           allOf:
           - $ref: '#/components/schemas/ConfirmationStatusEnum'
@@ -14112,6 +14903,10 @@ components:
       - finalized_at
       - id
       - minutes_paid
+      - payment_method
+      - payment_notes
+      - payment_proof_url
+      - payment_reference
       - rate_used
       - status
       - status_display
