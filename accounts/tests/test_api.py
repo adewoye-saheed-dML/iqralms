@@ -405,6 +405,7 @@ class MyChildrenAPITests(APITestCase):
 
 class PasswordResetAPITests(APITestCase):
     reset_url = reverse("rest_password_reset")
+    confirm_url = reverse("rest_password_reset_confirm")
 
     def test_password_reset_sends_email_with_frontend_link(self):
         user = StudentFactory(email="student.reset@example.com")
@@ -415,3 +416,100 @@ class PasswordResetAPITests(APITestCase):
         self.assertIn("/reset-password?uid=", sent_body)
         self.assertIn("&token=", sent_body)
         self.assertIn(f"({user.username})", sent_body)
+
+    def test_password_reset_confirm_flow(self):
+        import re
+        user = StudentFactory(email="student.confirm@example.com")
+        response = self.client.post(self.reset_url, {"email": user.email}, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        sent_body = mail.outbox[0].body
+        match = re.search(r"/reset-password\?uid=([^&\s]+)&token=([^\s]+)", sent_body)
+        self.assertIsNotNone(match)
+        uid, token = match.group(1), match.group(2)
+        confirm_resp = self.client.post(
+            self.confirm_url,
+            {
+                "uid": uid,
+                "token": token,
+                "new_password1": "SecurePass123!@#",
+                "new_password2": "SecurePass123!@#",
+            },
+            format="json",
+        )
+        self.assertEqual(confirm_resp.status_code, status.HTTP_200_OK, confirm_resp.data)
+        user.refresh_from_db()
+        self.assertTrue(user.check_password("SecurePass123!@#"))
+
+    def test_password_reset_confirm_handles_quoted_printable_artifacts(self):
+        import re
+        user = StudentFactory(email="student.qp@example.com")
+        self.client.post(self.reset_url, {"email": user.email}, format="json")
+        sent_body = mail.outbox[0].body
+        match = re.search(r"/reset-password\?uid=([^&\s]+)&token=([^\s]+)", sent_body)
+        self.assertIsNotNone(match)
+        uid, token = match.group(1), match.group(2)
+
+        # Simulate Quoted-Printable artifacts: '=3D' or '3D' prefixes, soft break '='
+        qp_uid = f"3D{uid}"
+        qp_token = f"3D{token}"
+        confirm_resp = self.client.post(
+            self.confirm_url,
+            {
+                "uid": qp_uid,
+                "token": qp_token,
+                "new_password1": "AnotherSecurePass987!",
+                "new_password2": "AnotherSecurePass987!",
+            },
+            format="json",
+        )
+        self.assertEqual(confirm_resp.status_code, status.HTTP_200_OK, confirm_resp.data)
+        user.refresh_from_db()
+        self.assertTrue(user.check_password("AnotherSecurePass987!"))
+
+    def test_password_reset_confirm_accepts_uidb64_parameter(self):
+        import re
+        user = StudentFactory(email="student.b64@example.com")
+        self.client.post(self.reset_url, {"email": user.email}, format="json")
+        sent_body = mail.outbox[0].body
+        match = re.search(r"/reset-password\?uid=([^&\s]+)&token=([^\s]+)", sent_body)
+        self.assertIsNotNone(match)
+        uid, token = match.group(1), match.group(2)
+
+        confirm_resp = self.client.post(
+            self.confirm_url,
+            {
+                "uidb64": uid,
+                "token": token,
+                "new_password1": "B64PassReset123!",
+                "new_password2": "B64PassReset123!",
+            },
+            format="json",
+        )
+        self.assertEqual(confirm_resp.status_code, status.HTTP_200_OK, confirm_resp.data)
+        user.refresh_from_db()
+        self.assertTrue(user.check_password("B64PassReset123!"))
+
+    def test_password_reset_confirm_returns_field_errors_for_weak_password(self):
+        import re
+        user = StudentFactory(email="student.weak@example.com")
+        self.client.post(self.reset_url, {"email": user.email}, format="json")
+        sent_body = mail.outbox[0].body
+        match = re.search(r"/reset-password\?uid=([^&\s]+)&token=([^\s]+)", sent_body)
+        self.assertIsNotNone(match)
+        uid, token = match.group(1), match.group(2)
+
+        confirm_resp = self.client.post(
+            self.confirm_url,
+            {
+                "uid": uid,
+                "token": token,
+                "new_password1": "password",
+                "new_password2": "password",
+            },
+            format="json",
+        )
+        self.assertEqual(confirm_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        # Verify errors are present and mirrored so clients see the clear reason
+        self.assertIn("new_password1", confirm_resp.data)
+        self.assertIn("new_password2", confirm_resp.data)
+        self.assertIn("common", str(confirm_resp.data["new_password1"]))

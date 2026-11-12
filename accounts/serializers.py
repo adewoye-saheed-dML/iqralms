@@ -16,12 +16,20 @@ only be resolved *within* it — there is no field here a client can set to reac
 another academy's rows.
 """
 
+import re
+from django.contrib.auth import get_user_model
+from django.contrib.auth.forms import SetPasswordForm
 from django.contrib.auth.password_validation import validate_password
+from django.contrib.auth.tokens import default_token_generator
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.utils import timezone as dj_timezone
+from django.utils.encoding import force_str
+from django.utils.http import urlsafe_base64_decode
+from django.utils.translation import gettext_lazy as _
 from dj_rest_auth.serializers import (
     LoginSerializer as DefaultLoginSerializer,
+    PasswordResetConfirmSerializer as DefaultPasswordResetConfirmSerializer,
     PasswordResetSerializer as DefaultPasswordResetSerializer,
 )
 from rest_framework import serializers
@@ -535,8 +543,35 @@ class TeacherPayoutAccountUpdateSerializer(serializers.Serializer):
         return configuration
 
 
+def sanitize_reset_param(val: str | None, is_uid: bool = False) -> str:
+    """Normalizes password reset parameters that may contain Quoted-Printable (MIME) artifacts
+
+    (e.g. '=3D' or '3D' prefixes, soft line break '=').
+    """
+    if not val:
+        return ""
+    s = str(val).strip().strip("'\"")
+    # Strip quoted-printable prefix '=3D' or '=3d' if preserved in query value
+    if s.lower().startswith("=3d"):
+        s = s[3:]
+    # Strip '3D' or '3d' prefix if introduced by URL split on '=3D'
+    if is_uid:
+        if s.lower().startswith("3d") and len(s) > 2:
+            s = s[2:]
+    else:
+        # Django tokens are <ts_b36>-<hash>. If prefixed with 3d and contains '-', strip 3d
+        if s.lower().startswith("3d") and "-" in s:
+            s = s[2:]
+    # Strip Quoted-Printable soft line breaks ('=\r\n', '=\n', or '=' before continuation chars)
+    s = re.sub(r"=\r?\n", "", s)
+    s = re.sub(r"=(?=[A-Za-z0-9_-])", "", s)
+    # Strip any trailing email artifacts or punctuation (. , ) > ] ;)
+    s = s.rstrip(".,)>];")
+    return s.strip()
+
+
 class CustomPasswordResetSerializer(DefaultPasswordResetSerializer):
-    """Custom password reset serializer providing frontend URL context."""
+    """Custom password reset serializer providing frontend URL context and HTML template."""
 
     def get_email_options(self):
         from django.conf import settings
@@ -545,7 +580,122 @@ class CustomPasswordResetSerializer(DefaultPasswordResetSerializer):
             settings, "FRONTEND_BASE_URL", "http://localhost:3000"
         ).rstrip("/")
         return {
+            "email_template_name": "registration/password_reset_email.txt",
+            "html_email_template_name": "registration/password_reset_email.html",
             "extra_email_context": {
                 "frontend_base_url": frontend_base_url,
-            }
+            },
         }
+
+
+class CustomPasswordResetConfirmSerializer(serializers.Serializer):
+    """Custom password reset confirmation serializer that tolerates Quoted-Printable (QP)
+
+    artifacts, accepts either `uid` or `uidb64`, handles URL kwargs fallback, and provides
+    clear, actionable password validation error feedback.
+    """
+
+    new_password1 = serializers.CharField(max_length=128)
+    new_password2 = serializers.CharField(max_length=128)
+    uid = serializers.CharField(required=False, allow_blank=True)
+    uidb64 = serializers.CharField(required=False, allow_blank=True)
+    token = serializers.CharField(required=False, allow_blank=True)
+
+    set_password_form_class = SetPasswordForm
+    user = None
+    set_password_form = None
+
+    def validate(self, attrs):
+        view = self.context.get("view")
+        kwargs = getattr(view, "kwargs", {}) if view else {}
+
+        raw_uid = (
+            attrs.get("uid")
+            or attrs.get("uidb64")
+            or self.initial_data.get("uidb64")
+            or self.initial_data.get("uid")
+            or kwargs.get("uidb64")
+            or kwargs.get("uid")
+            or ""
+        )
+        raw_token = (
+            attrs.get("token")
+            or self.initial_data.get("token")
+            or kwargs.get("token")
+            or ""
+        )
+
+        if not raw_uid:
+            raise serializers.ValidationError({"uid": [_("This field is required.")]})
+        if not raw_token:
+            raise serializers.ValidationError({"token": [_("This field is required.")]})
+
+        sanitized_uid = sanitize_reset_param(raw_uid, is_uid=True)
+        sanitized_token = sanitize_reset_param(raw_token, is_uid=False)
+
+        user = self._resolve_user(sanitized_uid, raw_uid)
+        if not user:
+            raise serializers.ValidationError({"uid": [_("Invalid value")]})
+        self.user = user
+
+        token_valid = self._verify_token(user, sanitized_token, raw_token)
+        if not token_valid:
+            raise serializers.ValidationError({"token": [_("Invalid value")]})
+
+        attrs["uid"] = sanitized_uid
+        attrs["token"] = sanitized_token
+
+        self.set_password_form = self.set_password_form_class(
+            user=self.user,
+            data=attrs,
+        )
+        if not self.set_password_form.is_valid():
+            errors = dict(self.set_password_form.errors)
+            # Django SetPasswordForm attaches validation errors to new_password2.
+            # Mirror to new_password1 so clients inspecting either field receive actionable messages.
+            if "new_password2" in errors and "new_password1" not in errors:
+                errors["new_password1"] = errors["new_password2"]
+            raise serializers.ValidationError(errors)
+
+        return attrs
+
+    def _resolve_user(self, sanitized_uid: str, raw_uid: str):
+        UserModel = get_user_model()
+        candidates = [sanitized_uid]
+        if raw_uid and raw_uid not in candidates:
+            candidates.append(raw_uid)
+        for c in list(candidates):
+            if c.lower().startswith("=3d") and len(c) > 3:
+                candidates.append(c[3:])
+            elif c.lower().startswith("3d") and len(c) > 2:
+                candidates.append(c[2:])
+
+        for candidate in candidates:
+            if not candidate:
+                continue
+            try:
+                decoded_pk = force_str(urlsafe_base64_decode(candidate))
+                return UserModel._default_manager.get(pk=decoded_pk)
+            except (TypeError, ValueError, OverflowError, UserModel.DoesNotExist):
+                continue
+        return None
+
+    def _verify_token(self, user, sanitized_token: str, raw_token: str) -> bool:
+        candidates = [sanitized_token]
+        if raw_token and raw_token not in candidates:
+            candidates.append(raw_token)
+        for c in list(candidates):
+            if c.lower().startswith("=3d") and len(c) > 3:
+                candidates.append(c[3:])
+            elif c.lower().startswith("3d") and len(c) > 2:
+                candidates.append(c[2:])
+
+        for candidate in candidates:
+            if not candidate:
+                continue
+            if default_token_generator.check_token(user, candidate):
+                return True
+        return False
+
+    def save(self):
+        return self.set_password_form.save()
