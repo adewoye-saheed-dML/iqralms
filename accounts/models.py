@@ -72,6 +72,11 @@ class User(AbstractUser):
             "to them. Generated automatically at signup."
         ),
     )
+    avatar_url = models.TextField(
+        blank=True,
+        default="",
+        help_text="Direct URL or data URL to the user's profile headshot image.",
+    )
 
     # Prompted for by createsuperuser, on top of AbstractUser's 'email'.
     REQUIRED_FIELDS = ["email", "role", "timezone"]

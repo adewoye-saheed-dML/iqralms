@@ -22,6 +22,7 @@ Literal segments sit above id routes, the repository's usual ordering.
 from django.urls import path
 
 from .views import (
+    AvatarUploadView,
     MeView,
     MyChildrenView,
     MyOrganizationTeacherConfigurationView,
@@ -36,6 +37,7 @@ app_name = "accounts"
 urlpatterns = [
     # Global account routes.
     path("me/", MeView.as_view(), name="me"),
+    path("me/avatar/", AvatarUploadView.as_view(), name="me-avatar"),
     path("my-children/", MyChildrenView.as_view(), name="my-children"),
     path("parent-links/", ParentLinkCreateView.as_view(), name="parent-link-create"),
     # Organization-scoped account routes.

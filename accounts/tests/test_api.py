@@ -513,3 +513,57 @@ class PasswordResetAPITests(APITestCase):
         self.assertIn("new_password1", confirm_resp.data)
         self.assertIn("new_password2", confirm_resp.data)
         self.assertIn("common", str(confirm_resp.data["new_password1"]))
+
+
+class AvatarAndProfileAPITests(APITestCase):
+    me_url = reverse("accounts:me")
+    avatar_url = reverse("accounts:me-avatar")
+
+    def test_patch_me_updates_profile_fields_and_avatar_url(self):
+        user = StudentFactory(first_name="Original", last_name="Name")
+        self.client.force_authenticate(user=user)
+
+        patch_resp = self.client.patch(
+            self.me_url,
+            {
+                "first_name": "Saheed",
+                "last_name": "Adewoye",
+                "avatar_url": "https://example.com/saheed.png",
+            },
+            format="json",
+        )
+        self.assertEqual(patch_resp.status_code, status.HTTP_200_OK, patch_resp.data)
+        user.refresh_from_db()
+        self.assertEqual(user.first_name, "Saheed")
+        self.assertEqual(user.last_name, "Adewoye")
+        self.assertEqual(user.avatar_url, "https://example.com/saheed.png")
+
+    def test_upload_avatar_file_creates_optimized_webp_data_uri(self):
+        import io
+        from PIL import Image
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        user = StudentFactory()
+        self.client.force_authenticate(user=user)
+
+        # Create in-memory test image
+        img = Image.new("RGB", (400, 300), color=(80, 120, 160))
+        img_io = io.BytesIO()
+        img.save(img_io, format="JPEG")
+        img_file = SimpleUploadedFile("headshot.jpg", img_io.getvalue(), content_type="image/jpeg")
+
+        response = self.client.post(self.avatar_url, {"avatar": img_file}, format="multipart")
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        self.assertTrue(response.data["avatar_url"].startswith("data:image/webp;base64,"))
+
+        user.refresh_from_db()
+        self.assertEqual(user.avatar_url, response.data["avatar_url"])
+
+    def test_delete_avatar_clears_user_avatar_url(self):
+        user = StudentFactory(avatar_url="https://example.com/old-avatar.png")
+        self.client.force_authenticate(user=user)
+
+        del_resp = self.client.delete(self.avatar_url)
+        self.assertEqual(del_resp.status_code, status.HTTP_200_OK)
+        user.refresh_from_db()
+        self.assertEqual(user.avatar_url, "")

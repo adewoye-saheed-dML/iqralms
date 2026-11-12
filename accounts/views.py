@@ -51,8 +51,10 @@ payouts.
 from drf_spectacular.utils import OpenApiResponse, extend_schema
 from rest_framework import generics, status
 from rest_framework.exceptions import NotFound, PermissionDenied
+from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 from rest_framework.authtoken.models import Token
 
 from organizations.permissions import (
@@ -135,8 +137,10 @@ class RegisterView(generics.CreateAPIView):
         return Response(body, status=status.HTTP_201_CREATED)
 
 
-class MeView(generics.RetrieveAPIView):
-    """GET /api/accounts/me/ — the logged-in user's own profile."""
+class MeView(generics.RetrieveUpdateAPIView):
+    """GET /api/accounts/me/ — the logged-in user's own profile.
+    PATCH /api/accounts/me/ — update profile fields (first_name, last_name, timezone, avatar_url).
+    """
 
     serializer_class = UserSerializer
     permission_classes = [IsAuthenticated]
@@ -146,6 +150,99 @@ class MeView(generics.RetrieveAPIView):
         return (
             User.objects.select_related("teacher_profile")
             .get(pk=self.request.user.pk)
+        )
+
+
+class AvatarUploadView(APIView):
+    """POST /api/accounts/me/avatar/ — upload or set a user headshot.
+    DELETE /api/accounts/me/avatar/ — remove user headshot.
+    """
+
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser, JSONParser]
+
+    def post(self, request, *args, **kwargs):
+        # 1. Direct file upload
+        file = (
+            request.FILES.get("avatar")
+            or request.FILES.get("file")
+            or request.FILES.get("headshot")
+            or request.FILES.get("image")
+        )
+        if file:
+            if file.size > 5 * 1024 * 1024:
+                return Response(
+                    {"detail": "Image file too large. Maximum size is 5MB."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            try:
+                import base64
+                import io
+                from PIL import Image, ImageOps
+
+                img = Image.open(file)
+                img = ImageOps.exif_transpose(img)
+                if img.mode not in ("RGB", "RGBA"):
+                    img = img.convert("RGBA" if "A" in img.mode else "RGB")
+
+                # Crop and resize to clean square 300x300 headshot
+                square = ImageOps.fit(img, (300, 300), method=Image.Resampling.LANCZOS)
+                buffer = io.BytesIO()
+                # Save as WebP for optimal compression and fast rendering
+                square.save(buffer, format="WEBP", quality=85, method=4)
+                raw_bytes = buffer.getvalue()
+                b64_data = base64.b64encode(raw_bytes).decode("utf-8")
+                avatar_url = f"data:image/webp;base64,{b64_data}"
+            except Exception as exc:
+                return Response(
+                    {"detail": f"Invalid image file: {str(exc)}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        else:
+            # 2. JSON avatar_url payload
+            avatar_url = request.data.get("avatar_url") or request.data.get("avatar") or ""
+            if not avatar_url or not isinstance(avatar_url, str):
+                return Response(
+                    {"detail": "No image file or avatar_url provided."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            avatar_url = avatar_url.strip()
+            lower = avatar_url.lower()
+            if not (
+                lower.startswith("data:image/")
+                or lower.startswith("http://")
+                or lower.startswith("https://")
+                or lower.startswith("/")
+            ):
+                return Response(
+                    {"detail": "Invalid avatar URL format. Must be an http/https URL or image data URI."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        user = request.user
+        user.avatar_url = avatar_url
+        user.save(update_fields=["avatar_url"])
+
+        return Response(
+            {
+                "detail": "Profile headshot updated successfully.",
+                "avatar_url": user.avatar_url,
+                "user": UserSerializer(user, context={"request": request}).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def delete(self, request, *args, **kwargs):
+        user = request.user
+        user.avatar_url = ""
+        user.save(update_fields=["avatar_url"])
+        return Response(
+            {
+                "detail": "Profile headshot removed successfully.",
+                "avatar_url": "",
+                "user": UserSerializer(user, context={"request": request}).data,
+            },
+            status=status.HTTP_200_OK,
         )
 
 

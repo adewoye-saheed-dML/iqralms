@@ -122,6 +122,7 @@ class UserSerializer(serializers.ModelSerializer):
             "teacher_profile",
             "date_joined",
             "date_joined_local",
+            "avatar_url",
         ]
         read_only_fields = [
             "id",
@@ -172,6 +173,7 @@ class LinkedStudentSerializer(serializers.ModelSerializer):
             "date_of_birth",
             "is_minor",
             "is_fully_active",
+            "avatar_url",
         ]
         read_only_fields = fields
 
