@@ -45,7 +45,7 @@ def verify_paystack_signature(raw_body: bytes, signature_header: Optional[str], 
         logger.error("PAYSTACK_SECRET_KEY is not configured.")
         return False
     expected = hmac.new(key, raw_body, hashlib.sha512).hexdigest()
-    return hmac.compare_digest(expected, signature_header.strip())
+    return hmac.compare_digest(expected, signature_header.strip().lower())
 
 
 class PaystackClient:
@@ -71,6 +71,9 @@ class PaystackClient:
         json_data: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
+        if not self.secret_key or self.secret_key.startswith("sk_test_placeholder"):
+            raise PaystackAPIError("Paystack secret key is not configured.", status_code=503)
+
         url = f"{PAYSTACK_API_BASE.rstrip('/')}/{path.lstrip('/')}"
         if params:
             query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
@@ -121,13 +124,6 @@ class PaystackClient:
         if len(clean_num) != 10:
             raise PaystackAPIError("Account number must be 10 digits for NUBAN bank verification.")
 
-        if getattr(settings, "DEBUG", False) and (not self.secret_key or self.secret_key.startswith("sk_test_")):
-            if getattr(settings, "PAYSTACK_MOCK_RESOLVE", True):
-                logger.info("DEBUG Paystack simulation: mock bank resolve for %s at %s", clean_num, bank_code)
-                return {
-                    "account_number": clean_num,
-                    "account_name": "USTADH AHMAD MUSA",
-                }
         res = self._request("GET", "bank/resolve", params={"account_number": clean_num, "bank_code": bank_code})
         return res.get("data", {})
 
@@ -159,19 +155,8 @@ class PaystackClient:
 
     def fetch_subaccount(self, id_or_code: str) -> Dict[str, Any]:
         """Fetch details of a Paystack subaccount by its ID or subaccount_code."""
-        if getattr(settings, "DEBUG", False) and (
-            not self.secret_key or self.secret_key.startswith("sk_test_")
-        ):
-            if getattr(settings, "PAYSTACK_MOCK_RESOLVE", True):
-                return {
-                    "subaccount_code": id_or_code,
-                    "business_name": "Academy Tuition",
-                    "settlement_bank": "BANK001",
-                    "account_number": "0123456789",
-                    "account_name": "TEST ACCOUNT",
-                    "active": True,
-                }
-        res = self._request("GET", f"subaccount/{id_or_code}")
+        safe_code = urllib.parse.quote(str(id_or_code), safe="")
+        res = self._request("GET", f"subaccount/{safe_code}")
         return res.get("data", {})
 
     # --- Tuition payment endpoints (§9b) ------------------------------------
@@ -205,25 +190,13 @@ class PaystackClient:
         if metadata:
             body["metadata"] = metadata
 
-        if getattr(settings, "DEBUG", False) and (
-            not self.secret_key or self.secret_key.startswith("sk_test_placeholder")
-        ):
-            cb = callback_url or "http://localhost:3000/app/billing/callback"
-            delim = "&" if "?" in cb else "?"
-            simulated_url = f"{cb}{delim}reference={reference}&status=success"
-            logger.info("DEBUG Paystack simulation: generated checkout URL %s", simulated_url)
-            return {
-                "authorization_url": simulated_url,
-                "access_code": f"mock_code_{reference}",
-                "reference": reference,
-            }
-
         res = self._request("POST", "transaction/initialize", json_data=body)
         return res.get("data", {})
 
     def verify_transaction(self, reference: str) -> Dict[str, Any]:
         """Verify the status of a transaction on Paystack."""
-        res = self._request("GET", f"transaction/verify/{reference}")
+        safe_ref = urllib.parse.quote(str(reference), safe="")
+        res = self._request("GET", f"transaction/verify/{safe_ref}")
         return res.get("data", {})
 
     # --- Subscription endpoints (§9a owner billing) --------------------------

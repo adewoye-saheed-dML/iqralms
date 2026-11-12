@@ -169,9 +169,17 @@ def children_in_organization(*, parent, organization):
         .filter(organization=membership.organization)
         .values("user_id")
     )
+    inactive_enrolled_here = (
+        StudentEnrollment.objects.filter(
+            organization=membership.organization,
+            status=EnrollmentStatus.INACTIVE,
+        )
+        .values("user_id")
+    )
     student_members_here = (
         OrganizationMembership.objects.active()
         .filter(organization=membership.organization, role=OrganizationRole.STUDENT)
+        .exclude(user_id__in=inactive_enrolled_here)
         .values("user_id")
     )
     from django.db.models import Q

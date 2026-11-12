@@ -1,5 +1,6 @@
 """Serializers for Platform Creator / Super Admin Command Center."""
 
+import re
 from decimal import Decimal
 from rest_framework import serializers
 from django.utils import timezone as dj_timezone
@@ -180,6 +181,9 @@ class PlatformAnnouncementSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "created_by", "created_at"]
 
 
+_HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$")
+
+
 class PlatformVideoConfigSerializer(serializers.Serializer):
     """Serializer for platform-wide live video classroom provider configuration."""
 
@@ -199,3 +203,34 @@ class PlatformVideoConfigSerializer(serializers.Serializer):
     total_recorded_sessions_count = serializers.IntegerField(read_only=True)
     updated_at = serializers.DateTimeField(read_only=True)
     updated_by = serializers.CharField(read_only=True)
+
+    def validate_jitsi_domain(self, value):
+        cleaned = (value or "").strip()
+        if cleaned and not _HOSTNAME_RE.match(cleaned):
+            raise serializers.ValidationError("Enter a valid hostname (for example, meet.jit.si) without protocol or path.")
+        return cleaned or "meet.jit.si"
+
+
+class PlatformContactInquirySerializer(serializers.Serializer):
+    """Public contact inquiry submission payload."""
+
+    name = serializers.CharField(max_length=120)
+    email = serializers.EmailField()
+    institution = serializers.CharField(max_length=150, required=False, allow_blank=True, default="")
+    message = serializers.CharField(max_length=4000)
+
+    @staticmethod
+    def _reject_newlines(value: str, field_name: str) -> str:
+        if "\r" in value or "\n" in value:
+            raise serializers.ValidationError(f"{field_name} cannot contain line breaks.")
+        return value.strip()
+
+    def validate_name(self, value):
+        return self._reject_newlines(value, "name")
+
+    def validate_email(self, value):
+        return self._reject_newlines(value, "email")
+
+    def validate_institution(self, value):
+        return self._reject_newlines(value, "institution")
+

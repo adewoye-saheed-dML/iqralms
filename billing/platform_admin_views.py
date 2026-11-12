@@ -12,11 +12,12 @@ from django.db import connection
 from django.db.models import Count, Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone as dj_timezone
-from django.utils.html import strip_tags
+from django.utils.html import escape, strip_tags
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework import permissions, status
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
+from rest_framework.throttling import SimpleRateThrottle
 from rest_framework.views import APIView
 
 from accounts.models import Role, User
@@ -42,6 +43,7 @@ from .platform_admin_serializers import (
     OnboardingEmailSendSerializer,
     PlatformActivitySerializer,
     PlatformAnnouncementSerializer,
+    PlatformContactInquirySerializer,
     PlatformOverviewSerializer,
     SubscriberDetailSerializer,
     SubscriberOnboardingDispatchSerializer,
@@ -53,18 +55,29 @@ logger = logging.getLogger(__name__)
 
 
 class IsPlatformAdmin(permissions.BasePermission):
-    """Strict permission: only global superuser, staff, or platform admin role may access."""
+    """Strict permission: only global superuser, staff, or platform admin may access."""
 
     def has_permission(self, request, view):
         user = request.user
         if not user or not user.is_authenticated:
             return False
-        if user.is_superuser or user.is_staff:
-            return True
-        # Allow accounts with admin role
-        if getattr(user, "role", None) in {"admin", Role.OWNER, "owner"}:
-            return getattr(user, "is_platform_admin", False) or user.is_superuser or user.is_staff
-        return False
+        return bool(
+            user.is_superuser
+            or user.is_staff
+            or getattr(user, "is_platform_admin", False)
+        )
+
+
+class ContactInquiryRateThrottle(SimpleRateThrottle):
+    """Limit public contact form submissions per client IP to prevent mail spam."""
+
+    scope = "contact_inquiry"
+
+    def get_rate(self):
+        return "5/min"
+
+    def get_cache_key(self, request, view):
+        return self.cache_format % {"scope": self.scope, "ident": self.get_ident(request)}
 
 
 DEFAULT_GUIDE_VIDEOS: List[Dict[str, Any]] = [
@@ -73,7 +86,7 @@ DEFAULT_GUIDE_VIDEOS: List[Dict[str, Any]] = [
         "title": "Academy Setup & Custom Branding",
         "description": "Configure your Quran academy name, custom logo icon, timezone, and student tuition billing currency.",
         "duration": "4:15",
-        "url": "https://www.youtube.com/watch?v=setup-academy",
+        "url": "https://iqralms.com/guides/setup-academy",
         "category": "Setup",
         "order": 1,
     },
@@ -82,7 +95,7 @@ DEFAULT_GUIDE_VIDEOS: List[Dict[str, Any]] = [
         "title": "Curriculum Architecture, Tracks & Progressive Levels",
         "description": "Establish progressive tracks (Hifz, Tajweed, Noorani Qaidah), age gates, and audio placement audition workflows.",
         "duration": "5:30",
-        "url": "https://www.youtube.com/watch?v=curriculum-levels",
+        "url": "https://iqralms.com/guides/curriculum-levels",
         "category": "Curriculum",
         "order": 2,
     },
@@ -91,7 +104,7 @@ DEFAULT_GUIDE_VIDEOS: List[Dict[str, Any]] = [
         "title": "Faculty Recruitment, Compensation & Bulk Bank Payouts",
         "description": "Authorize instructors to teach specific tracks, define hourly/per-class compensation rates, generate bank payout CSVs, and manage teacher receipts.",
         "duration": "6:45",
-        "url": "https://www.youtube.com/watch?v=faculty-payouts",
+        "url": "https://iqralms.com/guides/faculty-payouts",
         "category": "Faculty",
         "order": 3,
     },
@@ -100,7 +113,7 @@ DEFAULT_GUIDE_VIDEOS: List[Dict[str, Any]] = [
         "title": "Student Availability & Side-by-Side Teacher Allocation",
         "description": "How students and parents declare learning availability, comparing candidate teachers side-by-side with match quality badges, and teacher schedule agreements.",
         "duration": "4:50",
-        "url": "https://www.youtube.com/watch?v=schedule-matching",
+        "url": "https://iqralms.com/guides/schedule-matching",
         "category": "Scheduling",
         "order": 4,
     },
@@ -109,7 +122,7 @@ DEFAULT_GUIDE_VIDEOS: List[Dict[str, Any]] = [
         "title": "Virtual Classroom, Interactive Whiteboard & Session Recording",
         "description": "Using the built-in video room, interactive Quran page whiteboard, real-time audio recitation review, and attendance logs.",
         "duration": "5:10",
-        "url": "https://www.youtube.com/watch?v=classroom-tools",
+        "url": "https://iqralms.com/guides/classroom-tools",
         "category": "Classroom",
         "order": 5,
     },
@@ -147,7 +160,7 @@ class PlatformAdminOverviewView(APIView):
         total_academies = Organization.objects.count()
         subs = PlatformSubscription.objects.all()
 
-        active_subs = subs.filter(status=SubscriptionStatus.ACTIVE)
+        active_subs = subs.filter(status=SubscriptionStatus.ACTIVE).select_related("organization")
         active_subscribers = active_subs.count()
         trial_subscribers = subs.filter(status=SubscriptionStatus.PENDING).count()
         past_due_subscribers = subs.filter(status=SubscriptionStatus.PAST_DUE).count()
@@ -175,8 +188,8 @@ class PlatformAdminOverviewView(APIView):
         total_completed_classes = Booking.objects.filter(status="completed").count()
 
         # Calculate MRR across active subscriptions
-        mrr_usd = 0.0
-        mrr_ngn = 0.0
+        mrr_usd = Decimal("0.00")
+        mrr_ngn = Decimal("0.00")
         tiers_distribution: Dict[str, int] = {
             "starter": 0,
             "growth": 0,
@@ -190,9 +203,9 @@ class PlatformAdminOverviewView(APIView):
             org_currency = getattr(sub.organization, "currency", "USD") or "USD"
 
             if org_currency.upper() == "NGN":
-                mrr_ngn += float(tier_info.get("price_ngn") or 0)
+                mrr_ngn += Decimal(str(tier_info.get("price_ngn") or 0))
             else:
-                mrr_usd += float(tier_info.get("price_usd") or 0)
+                mrr_usd += Decimal(str(tier_info.get("price_usd") or 0))
 
         # Database health check
         db_healthy = True
@@ -206,6 +219,12 @@ class PlatformAdminOverviewView(APIView):
 
         from .models import PlatformSystemConfig
         video_cfg = PlatformSystemConfig.get_current()
+
+        from django.db.models import Sum
+        from payments.models import FamilyPayment
+        paid_tuition = FamilyPayment.objects.filter(status="paid")
+        tuition_ngn = paid_tuition.filter(currency__iexact="NGN").aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
+        tuition_usd = paid_tuition.exclude(currency__iexact="NGN").aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
 
         system_health = {
             "database": "operational" if db_healthy else "degraded",
@@ -225,10 +244,10 @@ class PlatformAdminOverviewView(APIView):
             "total_students": total_students,
             "total_teachers": total_teachers,
             "total_completed_classes": total_completed_classes,
-            "mrr_usd": round(mrr_usd, 2),
-            "mrr_ngn": round(mrr_ngn, 2),
-            "platform_gross_volume_usd": round(mrr_usd * 1.5, 2),
-            "platform_gross_volume_ngn": round(mrr_ngn * 1.5, 2),
+            "mrr_usd": round(float(mrr_usd), 2),
+            "mrr_ngn": round(float(mrr_ngn), 2),
+            "platform_gross_volume_usd": round(float(mrr_usd + tuition_usd), 2),
+            "platform_gross_volume_ngn": round(float(mrr_ngn + tuition_ngn), 2),
             "tiers_distribution": tiers_distribution,
             "system_health": system_health,
         }
@@ -304,9 +323,11 @@ class PlatformAdminSubscribersView(APIView):
             sub_status = sub.status if sub else "pending"
 
             active_students = len(org_students_map[org.id])
-            teachers_count = org.memberships.filter(
-                role=OrganizationRole.TEACHER, status=MembershipStatus.ACTIVE
-            ).count()
+            teachers_count = sum(
+                1
+                for m in org.memberships.all()
+                if m.role == OrganizationRole.TEACHER and m.status == MembershipStatus.ACTIVE
+            )
 
             owner_name = ""
             if owner:
@@ -450,7 +471,11 @@ class PlatformAdminActivitiesView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsPlatformAdmin]
 
     def get(self, request, *args, **kwargs):
-        limit = min(int(request.query_params.get("limit", 60)), 150)
+        raw_limit = request.query_params.get("limit", 60)
+        try:
+            limit = max(1, min(int(raw_limit), 150))
+        except (TypeError, ValueError):
+            raise ValidationError({"limit": "limit must be a positive integer."})
         category_filter = request.query_params.get("category", "").strip().lower()
 
         logs = AuditLog.objects.all().select_related("organization", "actor").order_by("-created_at")[:limit]
@@ -541,19 +566,20 @@ class PlatformAdminSendOnboardingEmailView(APIView):
         else:
             videos = [v for v in DEFAULT_GUIDE_VIDEOS if v["id"] in selected_ids]
 
-        academy_name = organization.name if organization else "your new Quran academy"
-        frontend_url = getattr(settings, "FRONTEND_BASE_URL", "http://localhost:3000")
+        academy_name = escape(organization.name) if organization else "your new Quran academy"
+        safe_custom_msg = escape(custom_msg) if custom_msg else ""
+        safe_frontend_url = escape(str(getattr(settings, "FRONTEND_BASE_URL", "http://localhost:3000")).rstrip("/"))
 
         # Compose HTML email body with video cards
         videos_html = "".join([
             f"""
             <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 14px; margin-bottom: 12px;">
                 <div style="font-weight: 600; font-size: 14px; color: #0f172a; margin-bottom: 4px;">
-                    Step {v['order']}: {v['title']} <span style="background: #e0f2fe; color: #0369a1; padding: 2px 6px; border-radius: 4px; font-size: 11px; margin-left: 6px;">{v['duration']}</span>
+                    Step {escape(str(v['order']))}: {escape(str(v['title']))} <span style="background: #e0f2fe; color: #0369a1; padding: 2px 6px; border-radius: 4px; font-size: 11px; margin-left: 6px;">{escape(str(v['duration']))}</span>
                 </div>
-                <p style="font-size: 12px; color: #475569; margin: 0 0 8px 0;">{v['description']}</p>
-                <a href="{v['url']}" style="display: inline-block; background: #0284c7; color: #ffffff; text-decoration: none; padding: 6px 12px; border-radius: 6px; font-size: 12px; font-weight: 500;">
-                    ▶ Watch Video Guide ({v['duration']})
+                <p style="font-size: 12px; color: #475569; margin: 0 0 8px 0;">{escape(str(v['description']))}</p>
+                <a href="{escape(str(v['url']))}" style="display: inline-block; background: #0284c7; color: #ffffff; text-decoration: none; padding: 6px 12px; border-radius: 6px; font-size: 12px; font-weight: 500;">
+                    ▶ Watch Video Guide ({escape(str(v['duration']))})
                 </a>
             </div>
             """
@@ -574,11 +600,11 @@ class PlatformAdminSendOnboardingEmailView(APIView):
                     <p style="font-size: 14px; line-height: 1.5; color: #334155;">
                         Assalamu Alaikum! Welcome to <strong>Iqra LMS</strong>. We are thrilled to partner with you to deliver world-class Quranic memorization, recitation, and Islamic education.
                     </p>
-                    {f'<div style="background: #f0fdf4; border-left: 4px solid #16a34a; padding: 12px; margin: 16px 0; font-size: 13px; color: #166534;"><strong>Note from Platform Founder:</strong><br>{custom_msg}</div>' if custom_msg else ''}
+                    {f'<div style="background: #f0fdf4; border-left: 4px solid #16a34a; padding: 12px; margin: 16px 0; font-size: 13px; color: #166534;"><strong>Note from Platform Founder:</strong><br>{safe_custom_msg}</div>' if safe_custom_msg else ''}
                     <h2 style="font-size: 16px; font-weight: 600; color: #0f172a; margin: 20px 0 12px 0;">Video Guides &amp; Launch Walkthroughs</h2>
                     {videos_html}
                     <div style="text-align: center; margin-top: 24px; padding-top: 20px; border-top: 1px solid #e2e8f0;">
-                        <a href="{frontend_url}/app/dashboard" style="background: #0f172a; color: #ffffff; text-decoration: none; padding: 10px 24px; border-radius: 8px; font-size: 14px; font-weight: 600; display: inline-block;">
+                        <a href="{safe_frontend_url}/app/dashboard" style="background: #0f172a; color: #ffffff; text-decoration: none; padding: 10px 24px; border-radius: 8px; font-size: 14px; font-weight: 600; display: inline-block;">
                             Log In to Your Academy Portal &rarr;
                         </a>
                     </div>
@@ -605,7 +631,11 @@ class PlatformAdminSendOnboardingEmailView(APIView):
                 fail_silently=False,
             )
         except Exception as exc:
-            logger.warning("send_mail failed (simulated or offline): %s", exc)
+            logger.error("Onboarding email send failed for %s: %s", recipient, exc)
+            return Response(
+                {"detail": "Unable to send onboarding guide email. Please check mail configuration."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
         # Record dispatch
         dispatch = None
@@ -723,17 +753,89 @@ class PlatformAdminVideoProviderView(APIView):
 
         # Record audit log
         try:
-            from audit_logs.models import AuditAction, AuditLog
-            AuditLog.objects.create(
-                action=getattr(AuditAction, "VIDEO_PROVIDER_UPDATED", "video.provider_updated"),
-                actor_id=request.user.id,
-                actor_email=request.user.email or request.user.username,
-                metadata={
-                    "video_provider": config.video_provider,
-                    "jitsi_domain": config.jitsi_domain,
-                },
-            )
-        except Exception:
-            pass
+            first_org = Organization.objects.order_by("id").first()
+            if first_org:
+                AuditLog.objects.create(
+                    organization=first_org,
+                    action=AuditAction.VIDEO_PROVIDER_UPDATED,
+                    actor=request.user,
+                    actor_id_snapshot=str(request.user.id),
+                    object_type="PlatformSystemConfig",
+                    object_id=str(config.pk),
+                    metadata={
+                        "video_provider": config.video_provider,
+                        "jitsi_domain": config.jitsi_domain,
+                    },
+                )
+        except Exception as exc:
+            logger.warning("Failed to record VIDEO_PROVIDER_UPDATED audit log: %s", exc)
 
         return Response(self._get_data(config), status=status.HTTP_200_OK)
+
+
+@extend_schema(
+    summary="Submit Institutional Contact / Onboarding Inquiry",
+    request=PlatformContactInquirySerializer,
+    responses={
+        201: OpenApiResponse(description="Inquiry received and dispatched."),
+        503: OpenApiResponse(description="Email dispatch unavailable."),
+    },
+    tags=["platform-admin"],
+)
+class PlatformContactInquiryView(APIView):
+    """Public endpoint for prospective academies and users to send support/onboarding inquiries."""
+
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+    throttle_classes = [ContactInquiryRateThrottle]
+
+    def post(self, request, *args, **kwargs):
+        serializer = PlatformContactInquirySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        name = data["name"].strip()
+        email = data["email"].strip()
+        institution = data.get("institution", "").strip()
+        message = data["message"].strip()
+
+        from_email = getattr(settings, "DEFAULT_FROM_EMAIL", "support@iqralms.org")
+        superusers = list(
+            User.objects.filter(is_superuser=True, is_active=True)
+            .exclude(email="")
+            .values_list("email", flat=True)
+        )
+        recipients = list(dict.fromkeys([from_email, *superusers]))
+
+        subject = f"[Iqra LMS Inquiry] {institution or name} ({email})"
+        body = (
+            f"New institutional inquiry submitted via Iqra LMS Contact Portal:\n\n"
+            f"Name: {name}\n"
+            f"Email: {email}\n"
+            f"Institution: {institution or 'Not specified'}\n\n"
+            f"Message:\n{message}\n"
+        )
+        try:
+            send_mail(
+                subject=subject,
+                message=body,
+                from_email=from_email,
+                recipient_list=recipients,
+                fail_silently=False,
+            )
+        except Exception as exc:
+            logger.error("Contact inquiry email send failed: %s", exc)
+            return Response(
+                {"detail": "Unable to dispatch your inquiry right now. Please try again later."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+
+        return Response(
+            {
+                "detail": "Thank you for reaching out. Your inquiry has been logged and sent to our institutional onboarding team.",
+                "name": name,
+                "email": email,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+

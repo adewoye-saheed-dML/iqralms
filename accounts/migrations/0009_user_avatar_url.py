@@ -13,6 +13,6 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name='user',
             name='avatar_url',
-            field=models.TextField(blank=True, default='', help_text="Direct URL or data URL to the user's profile headshot image."),
+            field=models.TextField(blank=True, db_default='', default='', help_text="Direct URL or data URL to the user's profile headshot image."),
         ),
     ]

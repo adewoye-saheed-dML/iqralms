@@ -222,3 +222,34 @@ class SessionRecordingAPITests(APITestCase):
             res = provider.create_meeting("session-unique-2")
             self.assertEqual(res.provider, "jitsi")
             self.assertTrue(res.join_url.startswith("https://custom-meet.iqralms.com/"))
+
+    def test_jitsi_room_name_is_hmac_not_raw_sha256(self):
+        import hashlib
+        from scheduling.providers import get_provider
+
+        identity = "org_1_booking_99"
+        res = get_provider("jitsi").create_meeting(identity)
+        raw_sha = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+        self.assertNotEqual(res.provider_meeting_id, f"quranacademy-{raw_sha}")
+
+    def test_booking_complete_rejects_unsafe_recording_url_and_invalid_query_params(self):
+        self.client.force_authenticate(user=self.teacher)
+        complete_url = reverse(
+            "scheduling:booking-complete",
+            kwargs={"organization_pk": self.org.pk, "pk": self.booking.pk},
+        )
+        bad = self.client.post(
+            complete_url,
+            {"recording_url": "javascript:alert(1)"},
+            format="json",
+        )
+        self.assertEqual(bad.status_code, status.HTTP_400_BAD_REQUEST)
+
+        self.client.force_authenticate(user=self.owner)
+        academy_bookings_url = reverse(
+            "scheduling:booking-academy",
+            kwargs={"organization_pk": self.org.pk},
+        )
+        bad_param = self.client.get(f"{academy_bookings_url}?teacher_id=abc")
+        self.assertEqual(bad_param.status_code, status.HTTP_400_BAD_REQUEST)
+

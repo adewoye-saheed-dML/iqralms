@@ -139,7 +139,7 @@ class SessionalExamFlowAPITests(APITestCase):
         }
         res_invalid = self.client.post(grade_url, invalid_grade_payload, format="json")
         self.assertEqual(res_invalid.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertIn("cannot exceed mark allotted", res_invalid.data["detail"])
+        self.assertIn("must be between 0 and", res_invalid.data["detail"])
 
         # Valid grading
         valid_grade_payload = {
@@ -439,4 +439,62 @@ class SessionalExamFlowAPITests(APITestCase):
         self.assertEqual(float(sub_data["total_score"]), 10.0)
         self.assertEqual(float(sub_data["percentage"]), 50.0)
         self.assertTrue(sub_data["passed"])  # passing_marks is 10.00
+
+    def test_sessional_exam_deadline_cross_org_track_and_report_card_isolation(self):
+        from datetime import timedelta
+        from django.utils import timezone as dj_timezone
+        from accounts.tests.factories import StudentFactory
+        from assessment.report_card_services import check_report_card_access
+        from curriculum.tests.factories import TrackFactory
+        from organizations.models import OrganizationRole
+        from organizations.tests.factories import OrganizationFactory, OrganizationMembershipFactory
+
+        foreign_org = OrganizationFactory()
+        foreign_track = TrackFactory(organization=foreign_org)
+
+        self.client.force_authenticate(user=self.lead)
+        create_url = f"/api/assessment/organizations/{self.org.pk}/sessional-exams/"
+        res_cross = self.client.post(
+            create_url,
+            {
+                "title": "Cross-Org Exam",
+                "academic_session": "2026/2027",
+                "track": foreign_track.pk,
+                "total_marks": "50.00",
+                "passing_marks": "25.00",
+            },
+            format="json",
+        )
+        self.assertEqual(res_cross.status_code, status.HTTP_400_BAD_REQUEST)
+
+        closed_exam = SessionalExam.objects.create(
+            organization=self.org,
+            level=self.level,
+            title="Expired Exam",
+            academic_session="2026/2027",
+            status=SessionalExamStatus.PUBLISHED,
+            end_date=dj_timezone.now() - timedelta(hours=1),
+            total_marks=Decimal("20.00"),
+            passing_marks=Decimal("10.00"),
+            created_by=self.lead,
+        )
+        q = SessionalExamQuestion.objects.create(
+            exam=closed_exam,
+            question_number=1,
+            question_text="Expired Q1",
+            marks_allotted=Decimal("20.00"),
+            question_type=QuestionType.WRITTEN,
+        )
+        self.client.force_authenticate(user=self.student)
+        res_expired = self.client.post(
+            f"/api/assessment/organizations/{self.org.pk}/sessional-exams/{closed_exam.pk}/submit/",
+            {"answers": [{"question_id": q.pk, "written_response": "Too late"}]},
+            format="json",
+        )
+        self.assertEqual(res_expired.status_code, status.HTTP_400_BAD_REQUEST)
+
+        peer_student = StudentFactory()
+        OrganizationMembershipFactory(user=peer_student, organization=self.org, role=OrganizationRole.STAFF)
+        self.assertFalse(check_report_card_access(peer_student, self.student, self.org))
+
 

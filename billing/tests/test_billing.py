@@ -846,3 +846,164 @@ class PlatformSubscriptionTests(TestCase):
         self.assertIn("Paystack network timeout", res.data["detail"])
 
 
+class PlatformBillingHardeningTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.owner = User.objects.create_user(
+            username="us_owner",
+            email="us_owner@academy.com",
+            role=Role.LEAD,
+            timezone="America/New_York",
+        )
+        self.foreign_org = Organization.objects.create(
+            name="US Quran Academy",
+            slug="us-quran-academy",
+            timezone="America/New_York",
+            currency="USD",
+            is_active=False,
+        )
+        OrganizationMembership.objects.create(
+            organization=self.foreign_org,
+            user=self.owner,
+            role=OrganizationRole.OWNER,
+            status=MembershipStatus.ACTIVE,
+        )
+
+    @patch("payments.paystack.PaystackClient.initialize_transaction")
+    def test_foreign_org_cannot_arbitrage_ngn_via_tz_param(self, mock_init):
+        mock_init.return_value = {
+            "authorization_url": "https://checkout.paystack.com/usd_sub",
+            "access_code": "acc_usd_arb",
+        }
+        self.client.force_authenticate(user=self.owner)
+
+        loc_res = self.client.get(
+            f"/api/billing/location/?organization_id={self.foreign_org.pk}&tz=Africa/Lagos"
+        )
+        self.assertEqual(loc_res.status_code, 200)
+        self.assertEqual(loc_res.data["currency"], "USD")
+        self.assertFalse(loc_res.data["is_nigeria"])
+
+        sub_res = self.client.post(
+            "/api/billing/subscribe/initialize/",
+            {"organization_id": self.foreign_org.pk, "tier": "starter", "tz": "Africa/Lagos"},
+            format="json",
+        )
+        self.assertEqual(sub_res.status_code, 200)
+        self.assertEqual(mock_init.call_args.kwargs["currency"], "USD")
+
+    @patch.object(settings, "PAYSTACK_SECRET_KEY", "test_paystack_secret")
+    def test_platform_subscription_webhook_verifies_amount_and_currency(self):
+        sub = PlatformSubscription.objects.create(
+            organization=self.foreign_org,
+            tier="growth",
+            status=SubscriptionStatus.PENDING,
+            paystack_initialization_reference="sub_ref_usd_1",
+        )
+
+        def sign(body_bytes: bytes) -> str:
+            return hmac.new(b"test_paystack_secret", body_bytes, hashlib.sha512).hexdigest()
+
+        underpaid_payload = json.dumps({
+            "event": "charge.success",
+            "data": {
+                "reference": "sub_ref_usd_1",
+                "status": "success",
+                "amount": 100,
+                "currency": "USD",
+                "metadata": {"type": "platform_subscription", "organization_id": self.foreign_org.pk},
+            },
+        }).encode("utf-8")
+        res_bad = self.client.post(
+            "/api/billing/webhook/",
+            data=underpaid_payload,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sign(underpaid_payload),
+        )
+        self.assertEqual(res_bad.status_code, 200)
+        self.assertEqual(res_bad.data["message"], "amount_mismatch")
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, SubscriptionStatus.PENDING)
+
+        wrong_curr_payload = json.dumps({
+            "event": "charge.success",
+            "data": {
+                "reference": "sub_ref_usd_1",
+                "status": "success",
+                "amount": 5000,
+                "currency": "NGN",
+                "metadata": {"type": "platform_subscription", "organization_id": self.foreign_org.pk},
+            },
+        }).encode("utf-8")
+        res_curr = self.client.post(
+            "/api/billing/webhook/",
+            data=wrong_curr_payload,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sign(wrong_curr_payload),
+        )
+        self.assertEqual(res_curr.status_code, 200)
+        self.assertEqual(res_curr.data["message"], "currency_mismatch")
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, SubscriptionStatus.PENDING)
+
+        valid_payload = json.dumps({
+            "id": "evt_sub_ok_1",
+            "event": "charge.success",
+            "data": {
+                "reference": "sub_ref_usd_1",
+                "status": "success",
+                "amount": 5000,
+                "currency": "USD",
+                "customer": {"customer_code": "CUS_USD_1"},
+                "metadata": {"type": "platform_subscription", "organization_id": self.foreign_org.pk},
+            },
+        }).encode("utf-8")
+        res_ok = self.client.post(
+            "/api/billing/webhook/",
+            data=valid_payload,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sign(valid_payload),
+        )
+        self.assertEqual(res_ok.status_code, 200)
+        self.assertEqual(res_ok.data["message"], "processed")
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, SubscriptionStatus.ACTIVE)
+
+    @patch("payments.paystack.PaystackClient.verify_transaction")
+    def test_subscription_status_fallback_verify_rejects_underpaid(self, mock_verify):
+        sub = PlatformSubscription.objects.create(
+            organization=self.foreign_org,
+            tier="growth",
+            status=SubscriptionStatus.PENDING,
+            paystack_initialization_reference="sub_ref_verify_1",
+        )
+        mock_verify.return_value = {
+            "status": "success",
+            "amount": 100,
+            "currency": "USD",
+            "metadata": {"organization_id": self.foreign_org.pk},
+        }
+        self.client.force_authenticate(user=self.owner)
+        res = self.client.get(
+            f"/api/billing/status/?organization_id={self.foreign_org.pk}&reference=sub_ref_verify_1"
+        )
+        self.assertEqual(res.status_code, 200)
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, SubscriptionStatus.PENDING)
+
+        mock_verify.return_value = {
+            "status": "success",
+            "amount": 5000,
+            "currency": "USD",
+            "customer": {"customer_code": "CUS_OK"},
+            "metadata": {"organization_id": self.foreign_org.pk},
+        }
+        res_ok = self.client.get(
+            f"/api/billing/status/?organization_id={self.foreign_org.pk}&reference=sub_ref_verify_1"
+        )
+        self.assertEqual(res_ok.status_code, 200)
+        sub.refresh_from_db()
+        self.assertEqual(sub.status, SubscriptionStatus.ACTIVE)
+
+
+

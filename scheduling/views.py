@@ -14,8 +14,14 @@ redirect or a bare refusal — plus the three waitlist endpoints the lead and th
 family read it through.
 """
 
+from datetime import date
+import logging
+
+logger = logging.getLogger(__name__)
+
 from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import URLValidator
 from django.db import transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
@@ -173,7 +179,7 @@ class AvailabilityListView(AcademyScopedView, generics.ListCreateAPIView):
                 organization=self.organization, teacher_id=teacher_id
             ).select_related("teacher")
 
-        from organizations.permissions import is_owner_admin_or_lead_teacher
+        from organizations.permissions import is_owner_admin_or_lead_teacher, is_teacher
         if is_owner_admin_or_lead_teacher(self, self.request.user):
             return Availability.objects.filter(
                 organization=self.organization
@@ -197,72 +203,46 @@ class AvailabilityListView(AcademyScopedView, generics.ListCreateAPIView):
             raise PermissionDenied("Only teachers can declare their own availability hours.")
 
         teacher_id = request.data.get("teacher_id")
-        if teacher_id and int(teacher_id) != user.id:
-            raise PermissionDenied("You cannot declare availability hours for another teacher.")
+        if teacher_id is not None:
+            try:
+                parsed_teacher_id = int(teacher_id)
+            except (ValueError, TypeError):
+                raise ValidationError({"teacher_id": ["Must be a valid integer."]})
+            if parsed_teacher_id != user.id:
+                raise PermissionDenied("You cannot declare availability hours for another teacher.")
+
+        if not getattr(user, "is_teacher", False):
+            raise PermissionDenied("Only accounts with a teacher role can declare teaching availability.")
 
         teacher = user
-
-        # Auto-ensure teacher has an approved configuration in this academy and fallback teacher profile
-        from accounts.models import OrganizationTeacherConfiguration, Role, TeacherProfile
-        from organizations.models import MembershipStatus, OrganizationMembership
-        membership = OrganizationMembership.objects.filter(
-            organization=self.organization,
-            user=teacher,
-            status=MembershipStatus.ACTIVE,
-        ).first()
-
-        # If user is teacher in organization but global role was student/unconfigured, ensure teacher role
-        if membership and not getattr(teacher, "is_teacher", False):
-            teacher.role = Role.SUB
-            teacher.save(update_fields=["role"])
-
-        if membership:
-            config, _ = OrganizationTeacherConfiguration.objects.get_or_create(
-                membership=membership,
-                defaults={"approved": True, "max_weekly_hours": 20, "hourly_payout_rate": 15.00},
-            )
-            if not config.approved:
-                config.approved = True
-                config.save(update_fields=["approved"])
-
-        if getattr(teacher, "is_teacher", False) and not getattr(teacher, "teacher_profile", None):
-            try:
-                TeacherProfile.objects.get_or_create(
-                    user=teacher,
-                    defaults={
-                        "is_lead": (teacher.role == Role.LEAD),
-                        "approved": True,
-                        "max_weekly_hours": 20,
-                        "hourly_payout_rate": 15.00 if teacher.role == Role.SUB else None,
-                    },
-                )
-            except Exception:
-                pass
 
         raw_windows = request.data.get("windows")
         if raw_windows is None:
             raw_windows = [request.data]
+        elif not isinstance(raw_windows, list) or not raw_windows or not all(isinstance(w, dict) for w in raw_windows):
+            raise ValidationError({"windows": ["Provide a non-empty list of availability window objects."]})
 
         created = []
-        for w in raw_windows:
-            serializer = AvailabilityCreateSerializer(data=w)
-            serializer.is_valid(raise_exception=True)
-            weekday = serializer.validated_data["weekday"]
-            start_time = serializer.validated_data["start_time"]
-            end_time = serializer.validated_data["end_time"]
+        with transaction.atomic():
+            for w in raw_windows:
+                serializer = AvailabilityCreateSerializer(data=w)
+                serializer.is_valid(raise_exception=True)
+                weekday = serializer.validated_data["weekday"]
+                start_time = serializer.validated_data["start_time"]
+                end_time = serializer.validated_data["end_time"]
 
-            try:
-                rows = Availability.create_from_local(
-                    organization=self.organization,
-                    teacher=teacher,
-                    weekday=weekday,
-                    start_local=start_time,
-                    end_local=end_time,
-                    tz_name=teacher.timezone or "UTC",
-                )
-                created.extend(rows)
-            except DjangoValidationError as exc:
-                raise as_drf_error(exc) from exc
+                try:
+                    rows = Availability.create_from_local(
+                        organization=self.organization,
+                        teacher=teacher,
+                        weekday=weekday,
+                        start_local=start_time,
+                        end_local=end_time,
+                        tz_name=teacher.timezone or "UTC",
+                    )
+                    created.extend(rows)
+                except DjangoValidationError as exc:
+                    raise as_drf_error(exc) from exc
 
         return Response(
             AvailabilitySerializer(created, many=True, context=self.get_serializer_context()).data,
@@ -336,13 +316,18 @@ class MyBookingListView(AcademyScopedView, generics.ListAPIView):
     permission_classes = [IsAuthenticated, IsOrganizationMember, IsStudentOrParent]
 
     def get_queryset(self):
+        from accounts.tenancy import children_in_organization
+
         user = self.request.user
+        child_ids = children_in_organization(
+            parent=user, organization=self.organization
+        ).values("id")
         return (
             Booking.objects.filter(
                 level__track__organization=self.organization,
             )
             .filter(
-                Q(student=user) | Q(student__parent_links__parent=user)
+                Q(student=user) | Q(student_id__in=child_ids)
             )
             .select_related(*BOOKING_RELATED)
             .distinct()
@@ -371,6 +356,20 @@ class AcademyBookingListView(AcademyScopedView, generics.ListAPIView):
     serializer_class = BookingSerializer
     permission_classes = [IsAuthenticated, IsOrganizationMember, IsOwnerAdminOrLeadTeacher]
 
+    @staticmethod
+    def _parse_int(value, field_name):
+        try:
+            return int(value)
+        except (ValueError, TypeError):
+            raise ValidationError({field_name: ["Must be a valid integer."]})
+
+    @staticmethod
+    def _parse_date(value, field_name):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            raise ValidationError({field_name: ["Must be a valid ISO date (YYYY-MM-DD)."]})
+
     def get_queryset(self):
         queryset = Booking.objects.filter(
             level__track__organization=self.organization
@@ -378,11 +377,11 @@ class AcademyBookingListView(AcademyScopedView, generics.ListAPIView):
 
         teacher_id = self.request.query_params.get("teacher_id") or self.request.query_params.get("teacher")
         if teacher_id:
-            queryset = queryset.filter(teacher_id=teacher_id)
+            queryset = queryset.filter(teacher_id=self._parse_int(teacher_id, "teacher_id"))
 
         student_id = self.request.query_params.get("student_id") or self.request.query_params.get("student")
         if student_id:
-            queryset = queryset.filter(student_id=student_id)
+            queryset = queryset.filter(student_id=self._parse_int(student_id, "student_id"))
 
         status_param = self.request.query_params.get("status")
         if status_param:
@@ -390,19 +389,19 @@ class AcademyBookingListView(AcademyScopedView, generics.ListAPIView):
 
         date_param = self.request.query_params.get("date")
         if date_param:
-            queryset = queryset.filter(start_time_utc__date=date_param)
+            queryset = queryset.filter(start_time_utc__date=self._parse_date(date_param, "date"))
 
         start_date = self.request.query_params.get("start_date")
         if start_date:
-            queryset = queryset.filter(start_time_utc__date__gte=start_date)
+            queryset = queryset.filter(start_time_utc__date__gte=self._parse_date(start_date, "start_date"))
 
         end_date = self.request.query_params.get("end_date")
         if end_date:
-            queryset = queryset.filter(start_time_utc__date__lte=end_date)
+            queryset = queryset.filter(start_time_utc__date__lte=self._parse_date(end_date, "end_date"))
 
         track_id = self.request.query_params.get("track_id") or self.request.query_params.get("track")
         if track_id:
-            queryset = queryset.filter(level__track_id=track_id)
+            queryset = queryset.filter(level__track_id=self._parse_int(track_id, "track_id"))
 
         return queryset
 
@@ -443,7 +442,12 @@ class BookingCancelView(AcademyScopedView, generics.GenericAPIView):
     permission_classes = [IsAuthenticated, IsOrganizationMember]
 
     def get_queryset(self):
+        from accounts.tenancy import children_in_organization
+
         user = self.request.user
+        child_ids = children_in_organization(
+            parent=user, organization=self.organization
+        ).values("id")
         return (
             Booking.objects.filter(
                 level__track__organization=self.organization
@@ -451,7 +455,7 @@ class BookingCancelView(AcademyScopedView, generics.GenericAPIView):
             .filter(
                 Q(student=user)
                 | Q(teacher=user)
-                | Q(student__parent_links__parent=user)
+                | Q(student_id__in=child_ids)
             )
             .select_related(*BOOKING_RELATED)
             .distinct()
@@ -518,35 +522,66 @@ class BookingCompleteView(AcademyScopedView, generics.GenericAPIView):
         },
     )
     def post(self, request, *args, **kwargs):
-        from .models import BookingStatus
-
-        booking = self.get_object()
-        if booking.status == BookingStatus.CANCELLED:
-            raise Conflict("A cancelled booking cannot be marked completed.")
-
-        duration_minutes = request.data.get("duration_minutes")
-        if duration_minutes is not None:
-            try:
-                val = int(duration_minutes)
-                if val > 0:
-                    booking.duration_minutes = val
-            except (ValueError, TypeError):
-                pass
-
-        booking.status = BookingStatus.COMPLETED
-        booking.save()
-
-        # Create or update session recording for owner reference with 60-day retention
         from datetime import timedelta
         from django.utils import timezone as dj_timezone
-        try:
+        from organizations.models import OrganizationRole
+        from .models import BookingStatus
+
+        target_booking = self.get_object()
+        membership = self.caller_membership
+        is_staff = bool(
+            membership
+            and membership.role in {
+                OrganizationRole.OWNER,
+                OrganizationRole.ADMIN,
+            }
+        )
+
+        duration_minutes = request.data.get("duration_minutes")
+        parsed_duration = None
+        if duration_minutes is not None:
+            try:
+                parsed_duration = int(duration_minutes)
+            except (ValueError, TypeError):
+                raise ValidationError({"duration_minutes": ["Session duration must be a valid integer."]})
+            if parsed_duration < 1 or parsed_duration > 240:
+                raise ValidationError({"duration_minutes": ["Session duration must be between 1 and 240 minutes."]})
+
+        raw_recording_url = request.data.get("recording_url")
+        if raw_recording_url:
+            validator = URLValidator(schemes=["http", "https"])
+            try:
+                validator(str(raw_recording_url))
+            except DjangoValidationError:
+                raise ValidationError({"recording_url": ["Must be a valid http(s) URL."]})
+
+        with transaction.atomic():
+            booking = (
+                Booking.objects.select_for_update()
+                .select_related(*BOOKING_RELATED)
+                .get(pk=target_booking.pk)
+            )
+            if booking.status == BookingStatus.CANCELLED:
+                raise Conflict("A cancelled booking cannot be marked completed.")
+
+            if parsed_duration is not None:
+                booking.duration_minutes = parsed_duration
+
+            booking.status = BookingStatus.COMPLETED
+            booking.save()
+
+            recording_url = (
+                str(raw_recording_url)
+                if raw_recording_url
+                else (booking.video_join_url or "")
+            )
             ClassSessionRecording.objects.get_or_create(
                 booking=booking,
                 defaults={
                     "organization": self.organization,
                     "duration_minutes": booking.duration_minutes,
                     "video_room_name": booking.video_provider_meeting_id or "",
-                    "recording_url": booking.video_join_url or "",
+                    "recording_url": recording_url,
                     "recorded_at": dj_timezone.now(),
                     "expires_at": dj_timezone.now() + timedelta(days=60),
                     "status": "ready",
@@ -559,11 +594,9 @@ class BookingCompleteView(AcademyScopedView, generics.GenericAPIView):
                     },
                 },
             )
-        except Exception:
-            pass
 
-        try:
             from audit_logs.services import record_event
+
             record_event(
                 organization=self.organization,
                 actor=request.user,
@@ -571,8 +604,6 @@ class BookingCompleteView(AcademyScopedView, generics.GenericAPIView):
                 target=booking,
                 metadata={"duration_minutes": booking.duration_minutes},
             )
-        except Exception:
-            pass
 
         body = BookingSerializer(booking, context=self.get_serializer_context()).data
         return Response(body, status=status.HTTP_200_OK)
@@ -616,10 +647,11 @@ class BookingMeetingView(AcademyScopedView, generics.GenericAPIView):
         is_teacher = booking.teacher_id == user.id
         is_student = booking.student_id == user.id
         from accounts.models import Role
+        from accounts.tenancy import children_in_organization
 
-        is_parent = getattr(user, "role", None) == Role.PARENT and user.child_links.filter(
-            student_id=booking.student_id
-        ).exists()
+        is_parent = getattr(user, "role", None) == Role.PARENT and children_in_organization(
+            parent=user, organization=self.organization
+        ).filter(pk=booking.student_id).exists()
 
         if not (is_owner_admin or is_teacher or is_student or is_parent):
             raise PermissionDenied("You do not have access to this class.")
@@ -761,6 +793,13 @@ class CohortListCreateView(AcademyScopedView, generics.ListCreateAPIView):
             return CohortCreateSerializer
         return CohortDetailSerializer
 
+    @staticmethod
+    def _parse_int(value, field_name):
+        try:
+            return int(value)
+        except (ValueError, TypeError):
+            raise ValidationError({field_name: ["Must be a valid integer."]})
+
     def get_queryset(self):
         qs = (
             Cohort.objects.filter(level__track__organization=self.organization)
@@ -769,13 +808,13 @@ class CohortListCreateView(AcademyScopedView, generics.ListCreateAPIView):
         )
         level_id = self.request.query_params.get("level_id")
         if level_id:
-            qs = qs.filter(level_id=level_id)
+            qs = qs.filter(level_id=self._parse_int(level_id, "level_id"))
         track_id = self.request.query_params.get("track_id")
         if track_id:
-            qs = qs.filter(level__track_id=track_id)
+            qs = qs.filter(level__track_id=self._parse_int(track_id, "track_id"))
         teacher_id = self.request.query_params.get("teacher_id")
         if teacher_id:
-            qs = qs.filter(teacher_id=teacher_id)
+            qs = qs.filter(teacher_id=self._parse_int(teacher_id, "teacher_id"))
         return qs
 
     @extend_schema(
@@ -816,8 +855,8 @@ class CohortListCreateView(AcademyScopedView, generics.ListCreateAPIView):
                     "schedule_start_utc": cohort.schedule_start_utc.isoformat(),
                 },
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to record cohort creation audit log: %s", exc)
         body = CohortDetailSerializer(cohort, context=self.get_serializer_context()).data
         return Response(body, status=status.HTTP_201_CREATED)
 
@@ -858,8 +897,8 @@ class CohortDetailView(AcademyScopedView, generics.RetrieveUpdateDestroyAPIView)
                 target=cohort,
                 metadata={"updated_fields": list(request.data.keys())},
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to record cohort creation audit log: %s", exc)
         return Response(
             CohortDetailSerializer(cohort, context=self.get_serializer_context()).data
         )
@@ -888,8 +927,8 @@ class CohortDetailView(AcademyScopedView, generics.RetrieveUpdateDestroyAPIView)
                     target=cohort,
                     metadata={"seats_cancelled": seats_count},
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to record cohort cancellation audit log: %s", exc)
             if not cohort.seat_bookings.exists():
                 cohort.delete()
             return Response(status=status.HTTP_204_NO_CONTENT)
@@ -921,6 +960,10 @@ class CohortStudentManageView(AcademyScopedView, APIView):
                 {"detail": "student_id is required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        try:
+            student_id = int(student_id)
+        except (ValueError, TypeError):
+            raise ValidationError({"student_id": ["Must be a valid integer."]})
 
         student = get_object_or_404(User, pk=student_id)
         if student.role != Role.STUDENT:
@@ -990,8 +1033,8 @@ class CohortStudentManageView(AcademyScopedView, APIView):
                     target=cohort,
                     metadata={"action": "add_student", "student_id": student.id, "booking_id": booking.id},
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to record cohort student add audit log: %s", exc)
 
         return Response(
             CohortDetailSerializer(cohort, context={"request": request}).data,
@@ -1006,10 +1049,6 @@ class CohortStudentManageView(AcademyScopedView, APIView):
         },
     )
     def delete(self, request, pk, student_id=None, *args, **kwargs):
-        cohort = get_object_or_404(
-            Cohort.objects.filter(level__track__organization=self.organization),
-            pk=pk,
-        )
         if not student_id:
             student_id = request.data.get("student_id") or request.query_params.get("student_id")
         if not student_id:
@@ -1017,15 +1056,29 @@ class CohortStudentManageView(AcademyScopedView, APIView):
                 {"detail": "student_id is required."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        try:
+            student_id = int(student_id)
+        except (ValueError, TypeError):
+            raise ValidationError({"student_id": ["Must be a valid integer."]})
 
         student = get_object_or_404(User, pk=student_id)
-        if not cohort.students.filter(pk=student.pk).exists():
-            return Response(
-                {"detail": "Student is not enrolled in this cohort."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
         with transaction.atomic():
+            cohort = (
+                Cohort.objects.select_for_update()
+                .filter(level__track__organization=self.organization, pk=pk)
+                .first()
+            )
+            if not cohort:
+                return Response(
+                    {"detail": "Cohort not found."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            if not cohort.students.filter(pk=student.pk).exists():
+                return Response(
+                    {"detail": "Student is not enrolled in this cohort."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
             cohort.remove_student(
                 student,
                 cancelled_by=request.user,
@@ -1041,13 +1094,30 @@ class CohortStudentManageView(AcademyScopedView, APIView):
                     target=cohort,
                     metadata={"action": "remove_student", "student_id": student.id},
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to record cohort removal audit log: %s", exc)
 
         return Response(
             CohortDetailSerializer(cohort, context={"request": request}).data,
             status=status.HTTP_200_OK,
         )
+
+
+class CohortStudentRemoveView(CohortStudentManageView):
+    """DELETE /api/scheduling/organizations/{id}/cohorts/{pk}/students/{student_id}/ — remove a student from a cohort."""
+
+    http_method_names = ["delete", "head", "options"]
+
+    @extend_schema(
+        operation_id="scheduling_organizations_cohorts_student_remove_by_id",
+        responses={
+            200: CohortDetailSerializer,
+            400: OpenApiResponse(description="Student not enrolled in cohort or missing student_id"),
+            404: OpenApiResponse(description="Cohort or student not found"),
+        },
+    )
+    def delete(self, request, pk, student_id=None, *args, **kwargs):
+        return super().delete(request, pk, student_id=student_id, *args, **kwargs)
 
 
 class CohortSelfEnrollView(AcademyScopedView, APIView):
@@ -1079,17 +1149,19 @@ class CohortSelfEnrollView(AcademyScopedView, APIView):
                     {"detail": "student_id is required for parent enrollment."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            from accounts.models import ParentLink
-            link_exists = ParentLink.objects.filter(
-                parent=request.user,
-                student_id=child_id,
-            ).exists()
-            if not link_exists:
+            try:
+                child_id = int(child_id)
+            except (ValueError, TypeError):
+                raise ValidationError({"student_id": ["Must be a valid integer."]})
+            from accounts.tenancy import children_in_organization
+            target_student = children_in_organization(
+                parent=request.user, organization=self.organization
+            ).filter(pk=child_id).first()
+            if not target_student:
                 return Response(
-                    {"detail": "You do not have a verified link to this student."},
+                    {"detail": "You do not have a verified link to this student in this academy."},
                     status=status.HTTP_403_FORBIDDEN,
                 )
-            target_student = get_object_or_404(User, pk=child_id)
         else:
             return Response(
                 {"detail": "Only students or parents can enroll via this endpoint."},
@@ -1157,8 +1229,8 @@ class CohortSelfEnrollView(AcademyScopedView, APIView):
                     target=cohort,
                     metadata={"action": "self_enroll", "student_id": target_student.id, "booking_id": booking.id},
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to record cohort self-enroll audit log: %s", exc)
 
         return Response(
             {
@@ -1168,9 +1240,6 @@ class CohortSelfEnrollView(AcademyScopedView, APIView):
             },
             status=status.HTTP_201_CREATED,
         )
-
-
-CohortCreateView = CohortListCreateView
 
 
 class OpenCohortListView(AcademyScopedView, generics.ListAPIView):
@@ -1249,13 +1318,16 @@ class MyWaitlistListView(AcademyScopedView, generics.ListAPIView):
     permission_classes = [IsAuthenticated, IsOrganizationMember, IsStudentOrParent]
 
     def get_queryset(self):
+        from accounts.tenancy import children_in_organization
+
         user = self.request.user
-        # distinct() because a student with two linked parents joins twice, which
-        # would list their entry once per link.
+        child_ids = children_in_organization(
+            parent=user, organization=self.organization
+        ).values("id")
         return (
             TeacherWaitlist.objects.in_organization(self.organization)
             .filter(
-                Q(student=user) | Q(student__parent_links__parent=user)
+                Q(student=user) | Q(student_id__in=child_ids)
             )
             .select_related(*WAITLIST_RELATED)
             .distinct()
@@ -1369,7 +1441,12 @@ class WaitlistPromoteView(AcademyScopedView, generics.GenericAPIView):
         assigned_teacher = None
         if teacher_id:
             from accounts.models import User
-            assigned_teacher = User.objects.filter(pk=teacher_id).first()
+            from organizations.models import MembershipStatus
+            assigned_teacher = User.objects.filter(
+                pk=teacher_id,
+                organization_memberships__organization=self.organization,
+                organization_memberships__status=MembershipStatus.ACTIVE,
+            ).distinct().first()
             if not assigned_teacher or not assigned_teacher.is_teacher:
                 raise ValidationError({"teacher_id": ["Invalid teacher selected."]})
 
@@ -1509,9 +1586,10 @@ class StudentAvailabilityListView(AcademyScopedView, generics.GenericAPIView):
         responses={200: StudentAvailabilitySerializer(many=True)},
     )
     def get(self, request, *args, **kwargs):
-        from accounts.models import ParentLink, Role
+        from accounts.models import Role
+        from accounts.tenancy import children_in_organization
         from organizations.models import StudentEnrollment
-        from organizations.permissions import is_owner_admin_or_lead_teacher
+        from organizations.permissions import is_owner_admin_or_lead_teacher, is_teacher
 
         caller = request.user
         raw_id = request.query_params.get("student_id")
@@ -1529,7 +1607,9 @@ class StudentAvailabilityListView(AcademyScopedView, generics.GenericAPIView):
         if target_student_id:
             # Check read permission for this student
             is_self = caller.id == target_student_id
-            is_parent = ParentLink.objects.filter(parent=caller, student_id=target_student_id).exists()
+            is_parent = children_in_organization(
+                parent=caller, organization=self.organization
+            ).filter(pk=target_student_id).exists()
             is_staff = is_owner_admin_or_lead_teacher(self, caller)
             is_assigned_teacher = StudentEnrollment.objects.filter(
                 organization=self.organization,
@@ -1547,7 +1627,9 @@ class StudentAvailabilityListView(AcademyScopedView, generics.GenericAPIView):
             # Listing without student_id:
             # If parent: list for all their linked children in this academy
             if getattr(caller, "role", None) == Role.PARENT:
-                child_ids = ParentLink.objects.filter(parent=caller).values_list("student_id", flat=True)
+                child_ids = children_in_organization(
+                    parent=caller, organization=self.organization
+                ).values("id")
                 qs = StudentAvailability.objects.filter(
                     organization=self.organization, student_id__in=child_ids
                 ).select_related("student", "created_by")
@@ -1555,13 +1637,18 @@ class StudentAvailabilityListView(AcademyScopedView, generics.GenericAPIView):
                 qs = StudentAvailability.objects.filter(
                     organization=self.organization
                 ).select_related("student", "created_by")
-            elif getattr(caller, "is_teacher", False):
-                student_ids = StudentEnrollment.objects.filter(
-                    organization=self.organization, teacher=caller
-                ).values_list("user_id", flat=True)
-                qs = StudentAvailability.objects.filter(
-                    organization=self.organization, student_id__in=student_ids
-                ).select_related("student", "created_by")
+            elif is_teacher(self, caller) or getattr(caller, "is_teacher", False):
+                membership = getattr(self, "caller_membership", None)
+                from organizations.models import OrganizationRole
+                if membership is not None and membership.role in {OrganizationRole.STUDENT, OrganizationRole.PARENT}:
+                    qs = StudentAvailability.objects.none()
+                else:
+                    student_ids = StudentEnrollment.objects.filter(
+                        organization=self.organization, teacher=caller
+                    ).values_list("user_id", flat=True)
+                    qs = StudentAvailability.objects.filter(
+                        organization=self.organization, student_id__in=student_ids
+                    ).select_related("student", "created_by")
             else:
                 qs = StudentAvailability.objects.none()
 
@@ -1575,11 +1662,11 @@ class StudentAvailabilityListView(AcademyScopedView, generics.GenericAPIView):
         responses={201: StudentAvailabilitySerializer(many=True)},
     )
     def post(self, request, *args, **kwargs):
-        from accounts.models import ParentLink, Role, User
+        from accounts.models import Role, User
+        from accounts.tenancy import children_in_organization, is_active_student_participant
         from django.db import transaction
         from notifications.services import notify_student_availability_updated
         from organizations.models import ScheduleAgreementStatus, StudentEnrollment
-        from organizations.permissions import is_owner_or_admin
 
         caller = request.user
         serializer = StudentAvailabilityBatchCreateSerializer(data=request.data)
@@ -1597,9 +1684,14 @@ class StudentAvailabilityListView(AcademyScopedView, generics.GenericAPIView):
         except User.DoesNotExist:
             raise ValidationError({"student_id": ["Student user not found."]})
 
+        if not is_active_student_participant(user=target_student, organization=self.organization):
+            raise PermissionDenied("Student is not an active participant in this academy.")
+
         # Permission check: solely for student or their parent for minors alone (owners/admins excluded)
         is_self = caller.id == target_student.id
-        is_parent = ParentLink.objects.filter(parent=caller, student=target_student).exists()
+        is_parent = children_in_organization(
+            parent=caller, organization=self.organization
+        ).filter(pk=target_student.id).exists()
 
         if getattr(target_student, "is_minor", False):
             if not is_parent:
@@ -1667,10 +1759,12 @@ class StudentAvailabilityDetailView(AcademyScopedView, generics.DestroyAPIView):
     serializer_class = StudentAvailabilitySerializer
 
     def get_queryset(self):
-        from accounts.models import ParentLink
+        from accounts.tenancy import children_in_organization
 
         caller = self.request.user
-        parent_child_ids = ParentLink.objects.filter(parent=caller).values_list("student_id", flat=True)
+        parent_child_ids = children_in_organization(
+            parent=caller, organization=self.organization
+        ).values("id")
         return StudentAvailability.objects.filter(
             Q(organization=self.organization)
             & (Q(student=caller) | Q(student_id__in=parent_child_ids))
@@ -1699,12 +1793,14 @@ class StudentAvailabilityAgreementView(AcademyScopedView, generics.GenericAPIVie
         agreed = serializer.validated_data["agreed"]
         notes = serializer.validated_data.get("notes", "")
 
-        qs = StudentEnrollment.objects.filter(
+        base_qs = StudentEnrollment.objects.filter(
             organization=self.organization,
             status=EnrollmentStatus.ACTIVE,
-        ).filter(
-            Q(user_id=student_id) | Q(id=student_id)
         ).select_related("teacher", "track", "user")
+
+        qs = base_qs.filter(user_id=student_id)
+        if not qs.exists():
+            qs = base_qs.filter(id=student_id)
 
         if not qs.exists():
             raise ValidationError({"student_id": ["Active student enrollment not found in this academy."]})
@@ -1717,16 +1813,17 @@ class StudentAvailabilityAgreementView(AcademyScopedView, generics.GenericAPIVie
 
         # Update all matching active enrollments for this student with this teacher (or the target enrollment for admin)
         target_enrollments = list(qs.filter(teacher=caller)) if enrollment.teacher_id == caller.id else [enrollment]
-        for enr in target_enrollments:
-            if agreed:
-                enr.schedule_agreement_status = ScheduleAgreementStatus.AGREED
-                enr.schedule_agreement_notes = notes
-                enr.schedule_agreed_at = dj_timezone.now()
-                enr.save(update_fields=["schedule_agreement_status", "schedule_agreement_notes", "schedule_agreed_at"])
-            else:
-                enr.schedule_agreement_status = ScheduleAgreementStatus.ALTERNATIVE_PROPOSED
-                enr.schedule_agreement_notes = notes
-                enr.save(update_fields=["schedule_agreement_status", "schedule_agreement_notes"])
+        with transaction.atomic():
+            for enr in target_enrollments:
+                if agreed:
+                    enr.schedule_agreement_status = ScheduleAgreementStatus.AGREED
+                    enr.schedule_agreement_notes = notes
+                    enr.schedule_agreed_at = dj_timezone.now()
+                    enr.save(update_fields=["schedule_agreement_status", "schedule_agreement_notes", "schedule_agreed_at"])
+                else:
+                    enr.schedule_agreement_status = ScheduleAgreementStatus.ALTERNATIVE_PROPOSED
+                    enr.schedule_agreement_notes = notes
+                    enr.save(update_fields=["schedule_agreement_status", "schedule_agreement_notes"])
 
         try:
             notify_schedule_agreement_response(
@@ -1782,7 +1879,7 @@ class TeacherAvailabilityMatchView(AcademyScopedView, generics.GenericAPIView):
         from accounts.models import OrganizationTeacherConfiguration, User
         from curriculum.models import TeacherTrack, Track
         from organizations.models import EnrollmentStatus, StudentEnrollment
-        from organizations.permissions import is_owner_admin_or_lead_teacher
+        from organizations.permissions import is_owner_admin_or_lead_teacher, is_teacher
 
         if not is_owner_admin_or_lead_teacher(self, request.user):
             raise PermissionDenied("Only academy leadership can view teacher availability matching.")
@@ -1836,23 +1933,58 @@ class TeacherAvailabilityMatchView(AcademyScopedView, generics.GenericAPIView):
 
         # If no track filter, also include active teachers in the academy
         if not track_id:
-            from accounts.models import Role
+            from accounts.models import TEACHER_ROLES
+            from organizations.models import MembershipStatus
             active_teachers = User.objects.filter(
                 organization_memberships__organization=self.organization,
-                role__in=[Role.SUB, Role.LEAD],
+                organization_memberships__status=MembershipStatus.ACTIVE,
+                role__in=TEACHER_ROLES,
             ).distinct()
             for t in active_teachers:
                 if t.id not in eligible_teachers_map:
                     eligible_teachers_map[t.id] = (t, getattr(enrollment, "track", None))
 
+        candidate_ids = list(eligible_teachers_map.keys())
+        windows_by_teacher: dict[int, list] = {tid: [] for tid in candidate_ids}
+        if candidate_ids:
+            for w in Availability.objects.filter(
+                organization=self.organization,
+                teacher_id__in=candidate_ids,
+            ).order_by("weekday", "start_time_utc"):
+                windows_by_teacher[w.teacher_id].append(w)
+
+        from django.db.models import Count
+
+        active_counts_by_teacher = (
+            dict(
+                StudentEnrollment.objects.filter(
+                    organization=self.organization,
+                    teacher_id__in=candidate_ids,
+                    status=EnrollmentStatus.ACTIVE,
+                )
+                .values("teacher_id")
+                .annotate(cnt=Count("id"))
+                .values_list("teacher_id", "cnt")
+            )
+            if candidate_ids
+            else {}
+        )
+
+        configs_by_teacher = (
+            {
+                cfg.membership.user_id: cfg
+                for cfg in OrganizationTeacherConfiguration.objects.filter(
+                    membership__organization=self.organization,
+                    membership__user_id__in=candidate_ids,
+                ).select_related("membership")
+            }
+            if candidate_ids
+            else {}
+        )
+
         results = []
         for teacher_id, (teacher_user, track_obj) in eligible_teachers_map.items():
-            teacher_windows = list(
-                Availability.objects.filter(
-                    organization=self.organization,
-                    teacher=teacher_user,
-                ).order_by("weekday", "start_time_utc")
-            )
+            teacher_windows = windows_by_teacher.get(teacher_user.id, [])
 
             # Calculate overlapping windows
             overlapping = []
@@ -1883,16 +2015,8 @@ class TeacherAvailabilityMatchView(AcademyScopedView, generics.GenericAPIView):
             else:
                 match_quality = "none"
 
-            active_students_count = StudentEnrollment.objects.filter(
-                organization=self.organization,
-                teacher=teacher_user,
-                status=EnrollmentStatus.ACTIVE,
-            ).count()
-
-            config = OrganizationTeacherConfiguration.objects.filter(
-                membership__organization=self.organization,
-                membership__user=teacher_user,
-            ).first()
+            active_students_count = active_counts_by_teacher.get(teacher_user.id, 0)
+            config = configs_by_teacher.get(teacher_user.id)
             max_hours = float(config.max_weekly_hours) if config and config.max_weekly_hours else None
 
             is_assigned = bool(enrollment and enrollment.teacher_id == teacher_user.id)

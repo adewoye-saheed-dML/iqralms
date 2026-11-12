@@ -13,6 +13,7 @@ default, which is what makes a fresh clone runnable.
 """
 
 import os
+from decimal import Decimal, InvalidOperation
 
 from django.core.exceptions import ImproperlyConfigured
 
@@ -58,6 +59,17 @@ def env_int(name, *, default):
         return int(raw.strip())
     except ValueError as exc:
         raise ImproperlyConfigured(f"{name}={raw!r} is not an integer.") from exc
+
+
+def env_decimal(name, *, default):
+    """A Decimal. A set-but-non-decimal value raises."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return Decimal(raw.strip())
+    except (InvalidOperation, ValueError) as exc:
+        raise ImproperlyConfigured(f"{name}={raw!r} is not a valid decimal.") from exc
 
 
 def env_list(name, *, default):

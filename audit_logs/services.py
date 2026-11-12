@@ -1,4 +1,3 @@
-import json
 from django.db import transaction
 from django.db.models import Model
 from organizations.models import active_membership
@@ -63,12 +62,12 @@ def record_event(*, organization, actor=None, action: str, target=None, metadata
     if action not in AuditAction.values:
         raise ValueError(f"Unknown audit action: {action}")
 
-    # Verify actor is a member of the organization, unless it's a system action (actor is None)
+    # Verify actor is a member of the organization (or a platform superuser/staff), unless it's a system action
     actor_type = ActorType.SYSTEM
     actor_id_snapshot = ""
     if actor is not None:
         membership = active_membership(user=actor, organization=organization)
-        if not membership:
+        if not membership and not getattr(actor, "is_superuser", False) and not getattr(actor, "is_staff", False):
             raise ValueError("Actor is not an active member of the organization")
         actor_type = ActorType.USER
         actor_id_snapshot = str(actor.pk)

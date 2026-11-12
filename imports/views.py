@@ -1,8 +1,14 @@
+import csv
+import logging
+import zipfile
+
 from rest_framework import generics, status
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.parsers import MultiPartParser, FormParser
 from django.db import transaction
-from drf_spectacular.utils import extend_schema, OpenApiResponse
+from drf_spectacular.utils import extend_schema
+from openpyxl.utils.exceptions import InvalidFileException
 
 from organizations.views import OrganizationScopedMixin
 from .models import ImportJob, ImportStatus
@@ -10,11 +16,15 @@ from .serializers import ImportJobValidateSerializer, ImportJobResponseSerialize
 from .permissions import CanImportRecords
 from .services import parse_import_file, guess_column_mapping, ImportValidator, commit_import
 
+logger = logging.getLogger(__name__)
+
+
 class AcademyScopedView(OrganizationScopedMixin):
     organization_url_kwarg = "organization_pk"
 
+
 class ImportValidateView(AcademyScopedView, generics.CreateAPIView):
-    permission_classes = [CanImportRecords]
+    permission_classes = [IsAuthenticated, CanImportRecords]
     serializer_class = ImportJobValidateSerializer
     parser_classes = [MultiPartParser, FormParser]
 
@@ -33,8 +43,14 @@ class ImportValidateView(AcademyScopedView, generics.CreateAPIView):
         # 1. Parse
         try:
             raw_rows = parse_import_file(file_obj, file_obj.name)
-        except Exception as e:
-            return Response({"error": f"Failed to parse file: {str(e)}"}, status=status.HTTP_400_BAD_REQUEST)
+        except ValueError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except (UnicodeDecodeError, csv.Error, zipfile.BadZipFile, InvalidFileException, OSError) as exc:
+            logger.info("Failed to parse import file for org %s: %s", self.organization_id, exc)
+            return Response(
+                {"error": "Failed to parse import file. Ensure it is a valid UTF-8 CSV or XLSX file."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
             
         if not raw_rows:
             return Response({"error": "File is empty or could not be parsed into rows."}, status=status.HTTP_400_BAD_REQUEST)
@@ -79,7 +95,7 @@ class ImportValidateView(AcademyScopedView, generics.CreateAPIView):
 
 
 class ImportCommitView(AcademyScopedView, generics.GenericAPIView):
-    permission_classes = [CanImportRecords]
+    permission_classes = [IsAuthenticated, CanImportRecords]
     
     def get_queryset(self):
         return ImportJob.objects.filter(organization=self.organization)
@@ -106,28 +122,39 @@ class ImportCommitView(AcademyScopedView, generics.GenericAPIView):
                 )
                 
             try:
-                commit_import(job)
+                with transaction.atomic():
+                    commit_import(job)
+                    from audit_logs.models import AuditAction
+                    from audit_logs.services import record_event
+                    record_event(
+                        organization=self.organization,
+                        actor=request.user,
+                        action=AuditAction.BULK_IMPORT_COMPLETED,
+                        target=job,
+                        metadata={
+                            "kind": job.kind,
+                            "row_count": job.row_count,
+                            "valid_row_count": job.valid_row_count,
+                            "created_count": job.created_count,
+                            "updated_count": job.updated_count,
+                            "invitations_created": job.invitations_created,
+                            "emails_sent": job.emails_sent,
+                            "emails_failed": job.emails_failed,
+                            "error_count": len(job.error_report) if job.error_report else 0,
+                        }
+                    )
+            except Exception:
+                job.save(update_fields=["status", "error_report"])
                 from audit_logs.models import AuditAction
                 from audit_logs.services import record_event
+
                 record_event(
                     organization=self.organization,
                     actor=request.user,
-                    action=AuditAction.BULK_IMPORT_COMPLETED,
+                    action=AuditAction.BULK_IMPORT_FAILED,
                     target=job,
-                    metadata={
-                        "kind": job.kind,
-                        "row_count": job.row_count,
-                        "valid_row_count": job.valid_row_count,
-                        "created_count": job.created_count,
-                        "updated_count": job.updated_count,
-                        "invitations_created": job.invitations_created,
-                        "emails_sent": job.emails_sent,
-                        "emails_failed": job.emails_failed,
-                        "error_count": len(job.error_report) if job.error_report else 0,
-                    }
+                    metadata={"kind": job.kind},
                 )
-            except Exception as e:
-                # job object in memory has error state from commit_import
                 response_serializer = ImportJobResponseSerializer(job)
                 return Response(response_serializer.data, status=status.HTTP_400_BAD_REQUEST)
                 

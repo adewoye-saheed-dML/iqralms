@@ -4,6 +4,7 @@ import json
 import logging
 
 from django.conf import settings
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework import permissions, serializers, status
@@ -27,7 +28,7 @@ from .serializers import (
 from .services import (
     initialize_platform_subscription,
     process_billing_webhook,
-    subscribe_organization,
+    verify_and_activate_subscription_charge,
 )
 
 logger = logging.getLogger(__name__)
@@ -206,7 +207,7 @@ class SubscriptionStatusView(APIView):
 
             if not (
                 request.user.is_superuser
-                or request.user.is_staff
+                or getattr(request.user, "is_platform_admin", False)
                 or membership
                 or has_child_membership
                 or has_enrollment
@@ -221,39 +222,45 @@ class SubscriptionStatusView(APIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        # Fallback sync: If subscription is pending and has a reference, check Paystack directly
-        # so user is immediately activated even if the webhook was delayed or dropped.
-        ref = request.query_params.get("reference") or subscription.paystack_initialization_reference
-        if subscription.status == "pending" and ref:
+        # Fallback sync: If subscription is pending and has a reference, allow owner/admin to verify Paystack directly
+        # so the academy is immediately activated even if the webhook was delayed or dropped.
+        can_verify = bool(
+            request.user.is_superuser
+            or (membership and membership.role in {OrganizationRole.OWNER, OrganizationRole.ADMIN})
+        )
+        stored_ref = subscription.paystack_initialization_reference
+        requested_ref = request.query_params.get("reference")
+        ref = stored_ref if (not requested_ref or requested_ref == stored_ref) else None
+        if can_verify and subscription.status == "pending" and ref:
             from payments.paystack import PaystackClient
-            from .models import SubscriptionStatus
             try:
                 client = PaystackClient()
                 v_data = client.verify_transaction(ref)
-                if v_data.get("status") == "success":
-                    subscription.status = SubscriptionStatus.ACTIVE
-                    customer_code = v_data.get("customer", {}).get("customer_code", "")
-                    if customer_code:
-                        subscription.paystack_customer_code = customer_code
-                    plan_obj = v_data.get("plan_object") or {}
-                    sub_code = (
-                        v_data.get("subscription_code")
-                        or plan_obj.get("subscription_code")
-                        or plan_obj.get("plan_code")
+                with transaction.atomic():
+                    locked_sub = PlatformSubscription.objects.select_for_update().select_related("organization").get(
+                        pk=subscription.pk
                     )
-                    if sub_code:
-                        subscription.paystack_subscription_code = sub_code
-                    if not subscription.current_period_end:
-                        from datetime import timedelta
-                        from django.utils import timezone as dj_tz
-                        subscription.current_period_end = dj_tz.now() + timedelta(days=30)
-                    subscription.save()
-                    if not organization.is_active:
-                        organization.is_active = True
-                        organization.save(update_fields=["is_active", "updated_at"])
-                    logger.info("Subscription for organization %s auto-activated via Paystack verify.", organization.pk)
-            except Exception as exc:
+                    if locked_sub.status == "pending":
+                        ok, reason = verify_and_activate_subscription_charge(
+                            locked_sub, v_data, require_status=True
+                        )
+                        if ok:
+                            logger.info(
+                                "Subscription for organization %s auto-activated via Paystack verify.",
+                                organization.pk,
+                            )
+                        else:
+                            logger.warning(
+                                "Auto-verify rejected for organization %s (ref=%s): %s",
+                                organization.pk,
+                                ref,
+                                reason,
+                            )
+                    subscription = locked_sub
+            except PaystackAPIError as exc:
                 logger.warning("Could not auto-verify subscription reference %s: %s", ref, exc)
+            except Exception as exc:
+                logger.warning("Unexpected error auto-verifying subscription reference %s: %s", ref, exc)
 
         return Response(PlatformSubscriptionSerializer(subscription).data)
 

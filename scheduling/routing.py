@@ -223,7 +223,7 @@ def matching_sub_teachers(level, *, organization):
 
     return (
         User.objects.filter(
-            role=Role.SUB,
+            role__in=[Role.SUB, Role.TEACHER],
             organization_memberships__organization=organization,
             organization_memberships__status=MembershipStatus.ACTIVE,
             organization_memberships__teacher_configuration__approved=True,
@@ -647,13 +647,11 @@ def promote_waitlist_entry(
             {"entry": [f"Waitlist entry does not belong to {getattr(organization, 'name', organization)}."]}
         )
 
-    if teacher and teacher != entry.requested_teacher:
-        entry.requested_teacher = teacher
-        entry.save(update_fields=["requested_teacher"])
+    candidate_teacher = teacher or entry.requested_teacher
 
     booking, why_not = _candidate(
         student=entry.student,
-        teacher=entry.requested_teacher,
+        teacher=candidate_teacher,
         level=entry.level,
         start_time_utc=start_time_utc or entry.requested_start_utc,
         duration_minutes=duration_minutes or entry.requested_duration_minutes,
@@ -667,6 +665,9 @@ def promote_waitlist_entry(
         # booking left behind by a failed stamp. Booking.save() takes the
         # teacher's lock inside this block and holds it to the outer commit.
         with transaction.atomic():
+            if teacher and teacher != entry.requested_teacher:
+                entry.requested_teacher = teacher
+                entry.save(update_fields=["requested_teacher"])
             booking.save()
             entry.mark_fulfilled(booking)
         return Routed(

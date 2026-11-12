@@ -43,7 +43,7 @@ class Role(models.TextChoices):
 
 
 #: Roles that may hold a TeacherProfile.
-TEACHER_ROLES = frozenset({Role.TEACHER.value, Role.LEAD.value, Role.SUB.value, "teacher"})
+TEACHER_ROLES = frozenset({Role.TEACHER.value, Role.LEAD.value, Role.SUB.value})
 
 
 class User(AbstractUser):
@@ -75,6 +75,7 @@ class User(AbstractUser):
     avatar_url = models.TextField(
         blank=True,
         default="",
+        db_default="",
         help_text="Direct URL or data URL to the user's profile headshot image.",
     )
 
@@ -111,6 +112,8 @@ class User(AbstractUser):
         return True
 
     def save(self, *args, **kwargs):
+        if self._state.adding and self.date_of_birth is not None and not self.is_minor:
+            self.is_minor = self.minor_from_date_of_birth(self.date_of_birth)
         if not self.signup_code:
             self.signup_code = generate_unique_signup_code(type(self))
         super().save(*args, **kwargs)

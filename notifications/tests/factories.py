@@ -10,6 +10,7 @@ from accounts.tests.factories import UserFactory
 from organizations.models import MembershipStatus, OrganizationMembership, OrganizationRole
 from organizations.tests.factories import OrganizationFactory
 
+from notifications.adapters import BaseNotificationProvider, DeliveryResult
 from notifications.models import (
     DeliveryChannel,
     DeliveryStatus,
@@ -61,3 +62,23 @@ class NotificationDeliveryFactory(factory.django.DjangoModelFactory):
     status = DeliveryStatus.SENT
     attempt_count = 1
     provider_message_id = factory.Sequence(lambda n: f"msg_{n}")
+
+
+class MockFailingProvider(BaseNotificationProvider):
+    """Test-only provider that simulates provider outage."""
+
+    channel = DeliveryChannel.EMAIL
+    provider_name = "mock_failing"
+
+    def __init__(self, error_code="PROVIDER_UNAVAILABLE", error_message="Provider service down"):
+        self.error_code = error_code
+        self.error_message = error_message
+
+    def send(
+        self, notification: Notification, delivery: NotificationDelivery
+    ) -> DeliveryResult:
+        return DeliveryResult(
+            success=False,
+            error_code=self.error_code,
+            error_message=self.error_message,
+        )

@@ -17,10 +17,13 @@ decision.
 """
 
 import csv
+import logging
 from datetime import timezone as dt_timezone
 
+logger = logging.getLogger(__name__)
+
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.db.models import Q
 from django.http import HttpResponse
 from django.utils.dateparse import parse_datetime
@@ -310,10 +313,11 @@ class TeacherPayoutConfirmView(AcademyScopedView, generics.GenericAPIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        payout.confirm_receipt(
-            confirmed=data["confirmed"],
-            notes=data.get("reason", ""),
-        )
+        with transaction.atomic():
+            payout.confirm_receipt(
+                confirmed=data["confirmed"],
+                notes=data.get("reason", ""),
+            )
 
         if not data["confirmed"]:
             try:
@@ -344,8 +348,8 @@ class TeacherPayoutConfirmView(AcademyScopedView, generics.GenericAPIView):
                         idempotency_key=f"payout:{payout.pk}:dispute:{payout.confirmed_at.timestamp() if payout.confirmed_at else 'now'}",
                         channels=[DeliveryChannel.IN_APP],
                     )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to send payout dispute notification for payout %s: %s", payout.pk, exc)
 
         return Response(
             MyTeacherPayoutSerializer(payout, context=self.get_serializer_context()).data,
@@ -536,12 +540,13 @@ class PayoutFinalizeView(AcademyScopedView, generics.GenericAPIView):
         data = serializer.validated_data
 
         try:
-            payout.finalize(
-                payment_reference=data.get("payment_reference", ""),
-                payment_method=data.get("payment_method", "bank_transfer"),
-                payment_proof_url=data.get("payment_proof_url", ""),
-                payment_notes=data.get("payment_notes", ""),
-            )
+            with transaction.atomic():
+                payout.finalize(
+                    payment_reference=data.get("payment_reference", ""),
+                    payment_method=data.get("payment_method", "bank_transfer"),
+                    payment_proof_url=data.get("payment_proof_url", ""),
+                    payment_notes=data.get("payment_notes", ""),
+                )
         except PayoutAlreadyFinalized as exc:
             raise Conflict(str(exc)) from exc
 
@@ -568,8 +573,8 @@ class PayoutFinalizeView(AcademyScopedView, generics.GenericAPIView):
                 idempotency_key=f"payout:{payout.pk}:disbursed",
                 channels=[DeliveryChannel.IN_APP],
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.warning("Failed to send payout disbursed notification for payout %s: %s", payout.pk, exc)
 
         body = TeacherPayoutSerializer(payout, context=self.get_serializer_context()).data
         return Response(body, status=status.HTTP_200_OK)
@@ -659,6 +664,12 @@ class PayoutExportView(AcademyScopedView, generics.GenericAPIView):
             "Teacher Notes",
         ])
 
+        def _csv_safe(val):
+            s = "" if val is None else str(val)
+            if s.lstrip().startswith(("=", "+", "-", "@", "\t", "\r")):
+                return f"'{s}"
+            return s
+
         for p in rows:
             cfg = config_map.get(p.teacher_id)
             user = p.teacher
@@ -687,21 +698,21 @@ class PayoutExportView(AcademyScopedView, generics.GenericAPIView):
             session_start = p.session_start_utc.isoformat() if p.session_start_utc else ""
 
             writer.writerow([
-                beneficiary_name,
-                bank_name,
-                bank_code,
-                account_number,
+                _csv_safe(beneficiary_name),
+                _csv_safe(bank_name),
+                _csv_safe(bank_code),
+                _csv_safe(account_number),
                 f"{p.amount:.2f}",
                 p.currency,
-                narration,
-                user.username,
+                _csv_safe(narration),
+                _csv_safe(user.username),
                 p.pk,
                 p.status,
                 p.minutes_paid,
                 f"{p.rate_used:.2f}",
                 session_start,
                 p.confirmation_status,
-                p.confirmation_notes,
+                _csv_safe(p.confirmation_notes),
             ])
 
         return response

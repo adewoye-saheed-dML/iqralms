@@ -17,35 +17,32 @@ def get_client_country(request, organization: Optional[Organization] = None) -> 
     7. Fallback: 'GLOBAL' (treated as international/USD).
     """
     meta = getattr(request, "META", {}) or {}
+    from django.conf import settings
+    allow_test_overrides = bool(getattr(settings, "DEBUG", False) or getattr(settings, "TESTING", False))
 
     # 1. Edge CDN headers
-    for header in (
-        "HTTP_CF_IPCOUNTRY",
-        "HTTP_X_VERCEL_IP_COUNTRY",
-        "HTTP_X_COUNTRY_CODE",
-        "HTTP_X_COUNTRY",
-    ):
+    edge_headers = ("HTTP_CF_IPCOUNTRY", "HTTP_X_VERCEL_IP_COUNTRY")
+    if allow_test_overrides:
+        edge_headers = (*edge_headers, "HTTP_X_COUNTRY_CODE", "HTTP_X_COUNTRY")
+    for header in edge_headers:
         val = meta.get(header)
         if val and isinstance(val, str) and len(val.strip()) == 2:
             return val.strip().upper()
 
-    # 2. Query param or request body (dev/test) — explicit country code
-    country_param = None
-    if hasattr(request, "query_params"):
-        country_param = request.query_params.get("country")
-    if not country_param and hasattr(request, "data") and isinstance(request.data, dict):
-        country_param = request.data.get("country")
+    # 2. Query param or request body (dev/test only) — explicit country code
+    if allow_test_overrides:
+        country_param = None
+        if hasattr(request, "query_params"):
+            country_param = request.query_params.get("country")
+        if not country_param and hasattr(request, "data") and isinstance(request.data, dict):
+            country_param = request.data.get("country")
 
-    if country_param and isinstance(country_param, str) and len(country_param.strip()) == 2:
-        return country_param.strip().upper()
+        if country_param and isinstance(country_param, str) and len(country_param.strip()) == 2:
+            return country_param.strip().upper()
 
-    # 3. Browser timezone passed by query param or request body (reliable client-side signal)
-    tz_param = ""
-    if hasattr(request, "query_params"):
-        tz_param = (request.query_params.get("tz") or request.query_params.get("timezone") or "").lower().strip()
-    if not tz_param and hasattr(request, "data") and isinstance(request.data, dict):
-        tz_param = str(request.data.get("tz") or request.data.get("timezone") or "").lower().strip()
-
+    # 3. Organization explicit timezone/currency check before trusting client tz_param
+    #    (prevents an academy registered outside Nigeria from passing ?tz=Africa/Lagos for NGN pricing,
+    #    while still letting onboarding academies with default 'UTC' timezone use browser tz).
     nigerian_timezones = (
         "africa/lagos",
         "lagos",
@@ -59,20 +56,26 @@ def get_client_country(request, organization: Optional[Organization] = None) -> 
         "africa/ndjamena",
     )
 
+    if organization is not None:
+        org_tz = (getattr(organization, "timezone", "") or "").lower().strip()
+        if org_tz in nigerian_timezones or getattr(organization, "currency", "").upper() == "NGN":
+            return "NG"
+        if org_tz and org_tz not in ("utc", "etc/utc"):
+            return "GLOBAL"
+
+    # 4. Browser timezone passed by query param or request body
+    tz_param = ""
+    if hasattr(request, "query_params"):
+        tz_param = (request.query_params.get("tz") or request.query_params.get("timezone") or "").lower().strip()
+    if not tz_param and hasattr(request, "data") and isinstance(request.data, dict):
+        tz_param = str(request.data.get("tz") or request.data.get("timezone") or "").lower().strip()
+
     if tz_param:
         if tz_param in nigerian_timezones:
             return "NG"
         # Explicit foreign browser timezone passed (e.g. America/New_York)
         if tz_param.startswith(("america/", "europe/", "asia/", "australia/")) or tz_param in ("us", "uk"):
             return "GLOBAL"
-
-    # 4. Organization context heuristic
-    if organization is not None:
-        tz = (getattr(organization, "timezone", "") or "").lower().strip()
-        if tz in nigerian_timezones:
-            return "NG"
-        if getattr(organization, "currency", "").upper() == "NGN":
-            return "NG"
 
     # 5. Authenticated user context heuristic
     user = getattr(request, "user", None)

@@ -116,14 +116,17 @@ def process_minor_student_parent_email(
         ).first()
 
         if existing_invitation and existing_invitation.is_valid():
-            raw_token = getattr(existing_invitation, "raw_token", "")
-            if raw_token:
-                send_invitation_email(
-                    existing_invitation,
-                    raw_token,
-                    student=student,
-                    signup_code=student.signup_code,
-                )
+            token, digest = OrganizationInvitation.generate_token_and_digest()
+            existing_invitation.token_digest = digest
+            existing_invitation.expires_at = timezone.now() + datetime.timedelta(days=7)
+            existing_invitation.save(update_fields=["token_digest", "expires_at"])
+            existing_invitation.raw_token = token
+            send_invitation_email(
+                existing_invitation,
+                token,
+                student=student,
+                signup_code=student.signup_code,
+            )
         else:
             token, digest = OrganizationInvitation.generate_token_and_digest()
             invitation = OrganizationInvitation.objects.create(

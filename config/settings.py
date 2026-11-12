@@ -1,29 +1,11 @@
 """
 Django settings for the Quran Academy platform.
 
-Phases 1-5 built the domain (accounts, curriculum, scheduling, routing, pricing +
-waitlist). Phase 6 drew the line this module now enforces: development defaults
-and production requirements are separate, and the production side *fails* rather
-than falling back.
-
-Three things changed shape in Phase 6 and are worth knowing before editing:
-
-* ``DEBUG`` defaults to **False**. A fresh clone that wants the development
-  experience opts in with ``DJANGO_DEBUG=1``; nothing gets it by accident.
-* ``DATABASE_URL`` is **required**, and must name PostgreSQL. There is
-  deliberately no SQLite fallback — a fallback is how SQLite became the
-  canonical database in the first place. Missing or non-PostgreSQL raises at
-  import with a message that says what to do (see docker-compose.yml).
-* User uploads live in **private** storage in every environment. There is no
-  ``MEDIA_URL`` and no media route in ``config/urls.py``; a recitation sample is
-  reached through a short-lived signed URL and nothing else.
-
-``DJANGO_PRODUCTION=1`` is the explicit flag that turns on the HTTPS-deployment
-settings and the hard requirements (a real secret, explicit hosts, an S3-compatible
-bucket). It is one flag rather than a settings-module hierarchy on purpose: the
-spec asked to keep this module simple.
-
-Every variable this file reads is documented in ``.env.example``.
+Development defaults and production requirements are intentionally separate:
+``DEBUG`` defaults to False, PostgreSQL via ``DATABASE_URL`` is required,
+uploads use private storage, and ``DJANGO_PRODUCTION=1`` enables strict
+production checks and HTTPS security headers. Every env var is documented in
+``.env.example``.
 """
 
 import sys
@@ -34,26 +16,18 @@ import dj_database_url
 
 from django.core.exceptions import ImproperlyConfigured
 
-TESTING = "pytest" in sys.modules or any("test" in arg for arg in sys.argv)
+TESTING = "pytest" in sys.modules or (len(sys.argv) > 1 and sys.argv[1] == "test")
 
-# The one application import this module makes, and the reason it is safe:
-# curriculum.validators holds constants and pure functions only, and touches
-# neither models nor settings. The upload cap belongs next to the validator that
-# enforces it and the tests that assert it, not duplicated here — but anything
-# added to that module must keep it import-light, or loading settings breaks with
-# AppRegistryNotReady.
+# curriculum.validators is pure-Python (no models/settings) so importing here
+# avoids AppRegistryNotReady while keeping the audio upload cap in one place.
 from curriculum.validators import MAX_PLACEMENT_AUDIO_BYTES
 
-from .env import env_bool, env_int, env_list, env_str
+from .env import env_bool, env_decimal, env_int, env_list, env_str
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 
 # --- Deployment mode --------------------------------------------------------
-# DEBUG defaults False (Phase 6): development opts in, production does not have
-# to remember to opt out. PRODUCTION is separate and explicit — it gates the
-# HTTPS settings and the hard requirements below, so a staging box behind TLS
-# gets them without having to look like production in any other way.
 
 DEBUG = env_bool("DJANGO_DEBUG", default=False)
 
@@ -154,7 +128,7 @@ INSTALLED_APPS = [
     "drf_spectacular",
     "corsheaders",
     "storages",
-     "anymail",
+    "anymail",
     # Local
     "accounts",
     "curriculum",
@@ -205,13 +179,7 @@ ASGI_APPLICATION = "config.asgi.application"
 
 
 # --- Database ---------------------------------------------------------------
-# PostgreSQL, required, no fallback (Phase 6). SQLite ran Phases 1-5 and left two
-# marks that are both gone now: a ``transaction_mode: IMMEDIATE`` option, which
-# existed because SQLite takes its write lock too late for the booking lock, and
-# a file-backed test database, which existed because shared-cache in-memory
-# SQLite locks per table. Neither applies to PostgreSQL, which has actual row
-# locks — see scheduling.models.TeacherBookingLock, and the test in
-# config/tests/test_settings.py that keeps either from creeping back.
+# PostgreSQL only (row-level locking via TeacherBookingLock; no SQLite fallback).
 
 DATABASE_URL = env_str("DATABASE_URL", default="")
 
@@ -286,6 +254,10 @@ DATABASE_SSLMODE = env_str("DJANGO_DB_SSLMODE", default="")
 if DATABASE_SSLMODE:
     DATABASES["default"].setdefault("OPTIONS", {})["sslmode"] = DATABASE_SSLMODE
 
+TEST_DATABASE_NAME = env_str("DJANGO_TEST_DB_NAME", default="")
+if TEST_DATABASE_NAME:
+    DATABASES["default"].setdefault("TEST", {})["NAME"] = TEST_DATABASE_NAME
+
 
 # --- Authentication ---------------------------------------------------------
 
@@ -323,20 +295,9 @@ STATIC_ROOT = BASE_DIR / "staticfiles"
 
 
 # --- Uploaded media: private in every environment ---------------------------
-# There is deliberately no MEDIA_URL and no media route in config/urls.py. A
-# recitation sample is a minor's voice, and Phases 2-5 served it off MEDIA_URL
-# where anyone holding the path could fetch it. Access now goes through a
-# short-lived signed URL and nothing else — see config/storage.py for the two
-# backends and curriculum/audio.py for the one function that mints the URLs.
-#
-# Two backends, one interface:
-#   s3            — an S3-compatible private bucket. Required in production.
-#                   Signed URLs are the bucket's own presigned URLs.
-#   private-local — MEDIA_ROOT on local disk, with url() *raising* rather than
-#                   returning anything fetchable. Signed URLs point at a
-#                   token-gated Django view. Development and tests.
+# There is no MEDIA_URL or public media route; access goes through short-lived
+# signed URLs (s3 presigned URLs in production, token-gated view in private-local).
 
-#: Where private-local keeps its files. Not served by anything.
 MEDIA_ROOT = env_str("DJANGO_MEDIA_ROOT", default=str(BASE_DIR / "media"))
 
 STORAGE_BACKEND = env_str(
@@ -472,10 +433,18 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_CLASSES": [] if TESTING else [
         "rest_framework.throttling.AnonRateThrottle",
         "rest_framework.throttling.UserRateThrottle",
+        "rest_framework.throttling.ScopedRateThrottle",
     ],
     "DEFAULT_THROTTLE_RATES": {
         "anon": env_str("DJANGO_THROTTLE_ANON", default="100/min"),
         "user": env_str("DJANGO_THROTTLE_USER", default="1000/min"),
+        "auth_login": env_str("DJANGO_THROTTLE_AUTH_LOGIN", default="10/min"),
+        "auth_register": env_str("DJANGO_THROTTLE_AUTH_REGISTER", default="10/min"),
+        "auth_password_reset": env_str("DJANGO_THROTTLE_PASSWORD_RESET", default="5/min"),
+        "auth_password_reset_confirm": env_str(
+            "DJANGO_THROTTLE_PASSWORD_RESET_CONFIRM", default="10/min"
+        ),
+        "auth_invitation": env_str("DJANGO_THROTTLE_INVITATION", default="20/min"),
     },
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
 }
@@ -507,24 +476,18 @@ SPECTACULAR_SETTINGS = {
     ),
     "VERSION": "0.6.0",
     "SERVE_INCLUDE_SCHEMA": False,
-    # Two serializers expose a field called "role" over *different* choice sets:
-    # the full Role for reading a user, and the self-registerable subset for
-    # signing up ('lead' is excluded, being the single academy-owner account).
-    # Without these names drf-spectacular resolves the collision itself and warns
-    # about it — and `check --deploy --fail-level WARNING` is part of this
-    # project's definition of done, so an unnamed enum is a failing check rather
-    # than a cosmetic nit.
-    # Phase 8 adds two more "status" choice sets on top of the booking one, so
-    # all three need names of their own for the same reason.
+    "SERVE_PERMISSIONS": (
+        ["rest_framework.permissions.IsAdminUser"]
+        if PRODUCTION
+        else ["rest_framework.permissions.AllowAny"]
+    ),
     "ENUM_NAME_OVERRIDES": {
         "RoleEnum": "accounts.models.Role.choices",
         "SelfRegisterableRoleEnum": "accounts.serializers.SELF_REGISTERABLE_ROLES",
         "BookingStatusEnum": "scheduling.models.BookingStatus.choices",
+        "RecordingStatusEnum": "scheduling.models.RecordingStatus.choices",
         "PayoutStatusEnum": "payouts.models.PayoutStatus.choices",
         "StatementStatusEnum": "payouts.models.StatementStatus.choices",
-        # SaaS Phase 1 adds a second "role" concept and a third "status" one, both
-        # deliberately independent of the account roles and booking statuses above
-        # — so both need names, for the same failing-check reason.
         "OrganizationRoleEnum": "organizations.models.OrganizationRole.choices",
         "AssignableOrganizationRoleEnum": (
             "organizations.serializers.ASSIGNABLE_ORGANIZATION_ROLES"
@@ -533,9 +496,17 @@ SPECTACULAR_SETTINGS = {
             "organizations.serializers.INVITABLE_ORGANIZATION_ROLES"
         ),
         "MembershipStatusEnum": "organizations.models.MembershipStatus.choices",
+        "EnrollmentStatusEnum": "organizations.models.EnrollmentStatus.choices",
+        "InvitationStatusEnum": "organizations.models.InvitationStatus.choices",
+        "PlacementStatusEnum": "curriculum.models.Status.choices",
         "AssignmentSubmissionStatusEnum": "assessment.models.SubmissionStatus.choices",
         "SessionalExamStatusEnum": "assessment.models.SessionalExamStatus.choices",
         "QuestionTypeEnum": "assessment.models.QuestionType.choices",
+        "DeliveryStatusEnum": "notifications.models.DeliveryStatus.choices",
+        "ImportStatusEnum": "imports.models.ImportStatus.choices",
+        "SubscriptionStatusEnum": "billing.models.SubscriptionStatus.choices",
+        "SubscriptionTierEnum": "billing.models.SubscriptionTier.choices",
+        "FamilyPaymentStatusEnum": "payments.models.FamilyPaymentStatus.choices",
     },
 }
 
@@ -554,7 +525,10 @@ if PRODUCTION:
     SECURE_SSL_REDIRECT = env_bool("DJANGO_SECURE_SSL_REDIRECT", default=True)
 
     SESSION_COOKIE_SECURE = True
+    SESSION_COOKIE_HTTPONLY = True
+    SESSION_COOKIE_SAMESITE = "Lax"
     CSRF_COOKIE_SECURE = True
+    CSRF_COOKIE_SAMESITE = "Lax"
     #: The CSRF cookie is read by JavaScript in a browser client, so this is
     #: opt-out; a token-only API client never needs it and should leave it on.
     CSRF_COOKIE_HTTPONLY = env_bool("DJANGO_CSRF_COOKIE_HTTPONLY", default=True)
@@ -607,13 +581,12 @@ ANYMAIL = {
     "RESEND_API_KEY": env_str("RESEND_API_KEY", default=""),
 }
 
-# --- Paystack (Phase 9) -----------------------------------------------------
+# --- Paystack & Billing -----------------------------------------------------
 PAYSTACK_SECRET_KEY = env_str("PAYSTACK_SECRET_KEY", default="")
 PAYSTACK_PUBLIC_KEY = env_str("PAYSTACK_PUBLIC_KEY", default="")
 PAYSTACK_PLAN_CODE = env_str("PAYSTACK_PLAN_CODE", default="PLN_monthly_sub")
 
-# --- Billing & Subscriptions (Phase 9) ---------------------------------------
-USD_DISPLAY_RATE = Decimal(env_str("USD_DISPLAY_RATE", default="1400.00"))
+USD_DISPLAY_RATE = env_decimal("USD_DISPLAY_RATE", default=Decimal("1400.00"))
 PAYSTACK_STARTER_PLAN_CODE = env_str(
     "PAYSTACK_STARTER_PLAN_CODE", default="PLN_starter_tier"
 )

@@ -16,11 +16,18 @@ class EmailOrUsernameModelBackend(ModelBackend):
         if not username or not password:
             return None
 
-        # Look up by either username or email (case-insensitive)
-        user = UserModel.objects.filter(
-            Q(username__iexact=username) | Q(email__iexact=username)
-        ).first()
+        # Look up all candidates matching username or email (case-insensitive)
+        candidates = list(
+            UserModel.objects.filter(
+                Q(username__iexact=username) | Q(email__iexact=username)
+            ).order_by("id")
+        )
+        if not candidates:
+            # Run the default password hasher once to mitigate timing attacks.
+            UserModel().set_password(password)
+            return None
 
-        if user and user.check_password(password) and self.user_can_authenticate(user):
-            return user
+        for user in candidates:
+            if user.check_password(password) and self.user_can_authenticate(user):
+                return user
         return None

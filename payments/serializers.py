@@ -63,6 +63,14 @@ class PaymentInitializeSerializer(serializers.Serializer):
     student_id = serializers.IntegerField(required=False, default=None)
     callback_url = serializers.URLField(required=False, allow_blank=True, default=None)
 
+    def validate_callback_url(self, value):
+        if value:
+            normalized = value.strip()
+            if not normalized.startswith(("http://", "https://")):
+                raise serializers.ValidationError("callback_url must be an http:// or https:// URL.")
+            return normalized
+        return None
+
 
 class PaymentInitializeResponseSerializer(serializers.Serializer):
     """Response returned upon successful payment initialization."""

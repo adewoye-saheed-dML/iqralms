@@ -37,50 +37,81 @@ def check_report_card_access(user: User, student: User, organization: Organizati
     """Verify whether ``user`` has permission to access ``student``'s report sheet.
 
     Allowed:
-    - The student themselves
-    - The parent of the student (especially minor students, or linked via ParentLink)
-    - Academy Owner or Administrator
-    - Teacher in the organization
+    - The student themselves (when enrolled or a member of ``organization``)
+    - The parent of the student (when active member and linked via ``children_in_organization``)
+    - Academy Owner, Administrator, or Staff
+    - Teacher in the organization attached to the student (or lead teacher / examiner)
     """
     if not user or not user.is_authenticated:
+        return False
+
+    from accounts.tenancy import children_in_organization
+    from organizations.models import OrganizationMembership
+
+    student_in_org = (
+        StudentEnrollment.objects.filter(organization=organization, user=student).exists()
+        or OrganizationMembership.objects.filter(organization=organization, user=student).exists()
+    )
+    if not student_in_org:
         return False
 
     # 1. Student themselves
     if user.id == student.id:
         return True
 
-    # 2. Academy Owner, Admin, or Staff
+    # 2. Academy Owner, Admin, or non-family Staff
     membership = active_membership(user=user, organization=organization)
-    if membership and membership.role in [
-        OrganizationRole.OWNER,
-        OrganizationRole.ADMIN,
-        OrganizationRole.STAFF,
-    ]:
+    if membership and (
+        membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+        or (
+            membership.role == OrganizationRole.STAFF
+            and getattr(user, "role", None) not in {Role.STUDENT, Role.PARENT}
+        )
+    ):
         return True
 
-    # 3. Teacher in the academy
+    # 3. Teacher in the academy (lead teacher, attached teacher, or examiner for this student)
     if membership and membership.role == OrganizationRole.TEACHER:
-        return True
+        if getattr(user, "role", None) == Role.LEAD:
+            return True
+        from .services import teacher_is_attached_to_student
 
-    # 4. Parent of the student (linked via ParentLink)
-    if user.role == Role.PARENT and ParentLink.objects.filter(parent=user, student=student).exists():
-        return True
+        if teacher_is_attached_to_student(user, student, organization):
+            return True
+        if SessionalExamSubmission.objects.filter(
+            exam__organization=organization,
+            student=student,
+        ).filter(models_q_examiner(user)).exists():
+            return True
+        return False
+
+    # 4. Parent of the student in this organization
+    if user.role == Role.PARENT:
+        return children_in_organization(parent=user, organization=organization).filter(pk=student.pk).exists()
 
     return False
 
 
-def get_academy_branding_data(organization_id: int) -> dict:
-    """Retrieve branding metadata (logoUrl, primaryColor) if stored."""
-    # Check Next.js app branding storage directory if on same host
-    fe_data_dir = os.path.join(settings.BASE_DIR, "..", "iqralms_fe", ".data", "branding")
-    branding_file = os.path.join(fe_data_dir, f"{organization_id}.json")
-    if os.path.exists(branding_file):
-        try:
-            with open(branding_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+def models_q_examiner(user: User):
+    from django.db.models import Q
+
+    return Q(graded_by=user) | Q(exam__created_by=user)
+
+
+def get_academy_branding_data(organization: Organization | int) -> dict:
+    """Retrieve branding metadata (logoUrl, primaryColor, accentColor) from the Organization model."""
+    org = (
+        organization
+        if isinstance(organization, Organization)
+        else Organization.objects.filter(pk=organization).first()
+    )
+    if not org:
+        return {}
+    return {
+        "logoUrl": org.logo_url or "",
+        "primaryColor": org.primary_color or "#0f766e",
+        "accentColor": org.accent_color or "#f59e0b",
+    }
 
 
 def generate_student_sessional_report_data(
@@ -89,7 +120,15 @@ def generate_student_sessional_report_data(
     academic_session: str | None = None,
 ) -> dict:
     """Aggregate student's sessional performance across all offered subjects."""
+    from django.http import Http404
+    from organizations.models import OrganizationMembership
+
     student = get_object_or_404(User.objects.filter(role=Role.STUDENT), pk=student_id)
+    if not (
+        StudentEnrollment.objects.filter(organization=organization, user=student).exists()
+        or OrganizationMembership.objects.filter(organization=organization, user=student).exists()
+    ):
+        raise Http404("Student not found in this academy.")
 
     # Determine academic session if omitted
     if not academic_session:
@@ -271,7 +310,7 @@ def generate_student_sessional_report_data(
     else:
         overall_status = "FAILED / NEEDS IMPROVEMENT"
 
-    branding = get_academy_branding_data(organization.id)
+    branding = get_academy_branding_data(organization)
     logo_url = branding.get("logoUrl") or ""
 
     student_name = f"{student.first_name} {student.last_name}".strip() or student.username
@@ -283,7 +322,6 @@ def generate_student_sessional_report_data(
             "username": student.username,
             "email": student.email,
             "is_minor": getattr(student, "is_minor", False),
-            "signup_code": getattr(student, "signup_code", ""),
         },
         "organization": {
             "id": organization.id,

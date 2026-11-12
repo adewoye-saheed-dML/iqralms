@@ -51,7 +51,15 @@ class IsLeadTeacher(BasePermission):
 
     def has_permission(self, request, view):
         user = request.user
-        return bool(user and user.is_authenticated and user.role == Role.LEAD)
+        if not (user and user.is_authenticated and user.role == Role.LEAD):
+            return False
+        membership = getattr(view, "caller_membership", None)
+        if membership is not None and membership.role in {
+            OrganizationRole.STUDENT,
+            OrganizationRole.PARENT,
+        }:
+            return False
+        return True
 
 
 class IsStudent(BasePermission):
@@ -81,7 +89,15 @@ class IsTeacher(BasePermission):
 
     def has_permission(self, request, view):
         user = request.user
-        return bool(user and user.is_authenticated and user.is_teacher)
+        if not (user and user.is_authenticated and user.is_teacher):
+            return False
+        membership = getattr(view, "caller_membership", None)
+        if membership is not None and membership.role in {
+            OrganizationRole.STUDENT,
+            OrganizationRole.PARENT,
+        }:
+            return False
+        return True
 
 
 class IsLeadTeacherOrStudent(BasePermission):
@@ -98,11 +114,15 @@ class IsLeadTeacherOrStudent(BasePermission):
 
     def has_permission(self, request, view):
         user = request.user
-        return bool(
-            user
-            and user.is_authenticated
-            and user.role in {Role.LEAD, Role.STUDENT}
-        )
+        if not (user and user.is_authenticated and user.role in {Role.LEAD, Role.STUDENT}):
+            return False
+        membership = getattr(view, "caller_membership", None)
+        if membership is not None:
+            if membership.role == OrganizationRole.PARENT:
+                return False
+            if user.role == Role.LEAD and membership.role == OrganizationRole.STUDENT:
+                return False
+        return True
 
 
 class CanManageAcademyCurriculum(BasePermission):

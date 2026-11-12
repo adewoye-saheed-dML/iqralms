@@ -236,12 +236,20 @@ class PricingAgreement(models.Model):
         ``full_clean()`` on historical records for no gain (see tech-debt.md on
         ``full_clean()`` inside ``save()``).
         """
-        return (
-            type(self)
-            .objects.filter(student_id=self.student_id, level_id=self.level_id, active=True)
-            .exclude(pk=self.pk)
-            .update(active=False)
-        )
+        with transaction.atomic():
+            qs = (
+                type(self)
+                .objects.select_for_update()
+                .filter(student_id=self.student_id, level_id=self.level_id, active=True)
+                .exclude(pk=self.pk)
+            )
+            list(qs.values_list("pk", flat=True))
+            return (
+                type(self)
+                .objects.filter(student_id=self.student_id, level_id=self.level_id, active=True)
+                .exclude(pk=self.pk)
+                .update(active=False)
+            )
 
     # --- Validation ---------------------------------------------------------
 

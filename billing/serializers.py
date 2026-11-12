@@ -51,8 +51,13 @@ class PlatformSubscriptionSerializer(serializers.ModelSerializer):
         return obj.student_cap
 
     def get_active_students(self, obj) -> int:
+        cached = getattr(obj, "_cached_active_students", None)
+        if cached is not None:
+            return cached
         from .services import get_active_student_count
-        return get_active_student_count(obj.organization)
+        count = get_active_student_count(obj.organization)
+        setattr(obj, "_cached_active_students", count)
+        return count
 
     def get_remaining_capacity(self, obj) -> int | None:
         cap = obj.student_cap
@@ -94,6 +99,14 @@ class SubscribeRequestSerializer(serializers.Serializer):
     )
     callback_url = serializers.CharField(required=False, allow_blank=True, default=None)
     tz = serializers.CharField(required=False, allow_blank=True, default=None)
+
+    def validate_callback_url(self, value):
+        if not value:
+            return value
+        cleaned = value.strip()
+        if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+            raise serializers.ValidationError("Callback URL must use http:// or https://.")
+        return cleaned
 
     def to_internal_value(self, data):
         if "plan_code" in data:

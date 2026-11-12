@@ -222,7 +222,19 @@ class OrganizationDetailView(OrganizationScopedMixin, generics.RetrieveUpdateAPI
         },
     )
     def patch(self, request, *args, **kwargs):
-        return super().patch(request, *args, **kwargs)
+        updated_fields = sorted(request.data.keys()) if isinstance(request.data, dict) else []
+        response = super().patch(request, *args, **kwargs)
+        from audit_logs.models import AuditAction
+        from audit_logs.services import record_event
+
+        record_event(
+            organization=self.organization,
+            actor=request.user,
+            action=AuditAction.ORGANIZATION_SETTINGS_UPDATED,
+            target=self.organization,
+            metadata={"updated_fields": updated_fields},
+        )
+        return response
 
 
 # --- Memberships -------------------------------------------------------------
@@ -325,25 +337,28 @@ class OrganizationMembershipDetailView(OrganizationScopedMixin, generics.UpdateA
         membership = serializer.save()
         
         from audit_logs.models import AuditAction
-        metadata = {}
-        action = None
-        if old_role != membership.role:
-            action = AuditAction.MEMBERSHIP_ROLE_CHANGED
-            metadata["old_role"] = old_role
-            metadata["new_role"] = membership.role
-        elif old_status != membership.status:
-            action = AuditAction.MEMBERSHIP_SUSPENDED if membership.status == "suspended" else AuditAction.MEMBERSHIP_REACTIVATED
-            metadata["old_status"] = old_status
-            metadata["new_status"] = membership.status
-            
         from audit_logs.services import record_event
-        if action:
+
+        if old_role != membership.role:
             record_event(
                 organization=self.organization,
                 actor=request.user,
-                action=action,
+                action=AuditAction.MEMBERSHIP_ROLE_CHANGED,
                 target=membership,
-                metadata=metadata,
+                metadata={"old_role": old_role, "new_role": membership.role},
+            )
+        if old_status != membership.status:
+            status_action = (
+                AuditAction.MEMBERSHIP_SUSPENDED
+                if membership.status == "suspended"
+                else AuditAction.MEMBERSHIP_REACTIVATED
+            )
+            record_event(
+                organization=self.organization,
+                actor=request.user,
+                action=status_action,
+                target=membership,
+                metadata={"old_status": old_status, "new_status": membership.status},
             )
         
         body = OrganizationMembershipSerializer(
@@ -387,7 +402,12 @@ class StudentEnrollmentListCreateView(OrganizationScopedMixin, generics.ListCrea
 
         teacher_filter = self.request.query_params.get("teacher_id")
         if teacher_filter:
-            queryset = queryset.filter(teacher_id=teacher_filter)
+            try:
+                queryset = queryset.filter(teacher_id=int(teacher_filter))
+            except (ValueError, TypeError):
+                from rest_framework.exceptions import ValidationError
+
+                raise ValidationError({"teacher_id": ["Must be a valid integer."]})
 
         return queryset
 
@@ -427,6 +447,17 @@ class StudentEnrollmentListCreateView(OrganizationScopedMixin, generics.ListCrea
         serializer.is_valid(raise_exception=True)
         enrollment = serializer.save()
 
+        from audit_logs.models import AuditAction
+        from audit_logs.services import record_event
+
+        record_event(
+            organization=self.organization,
+            actor=request.user,
+            action=AuditAction.ENROLLMENT_CREATED,
+            target=enrollment,
+            metadata={"student_id": enrollment.user_id, "track_id": enrollment.track_id},
+        )
+
         from .serializers import StudentListSerializer
 
         body = StudentListSerializer(
@@ -438,10 +469,10 @@ class StudentEnrollmentListCreateView(OrganizationScopedMixin, generics.ListCrea
 class MyStudentEnrollmentListView(OrganizationScopedMixin, generics.ListAPIView):
     """GET /api/organizations/<organization_pk>/students/mine/ — role-specific student list.
 
-    - Teachers/Lead teachers read students assigned to them via Booking in this academy.
+    - Teachers/Lead teachers read students assigned to them via Booking or Enrollment in this academy.
     - Parents read their linked children enrolled in this academy.
     - Owners/Admins read all enrolled students in this academy.
-    - Students are denied access.
+    - Students read their own enrollments in this academy.
     """
 
     permission_classes = [IsAuthenticated, IsOrganizationMember]
@@ -479,7 +510,9 @@ class MyStudentEnrollmentListView(OrganizationScopedMixin, generics.ListAPIView)
             try:
                 base_qs = base_qs.filter(track_id=int(track_id))
             except (ValueError, TypeError):
-                pass
+                from rest_framework.exceptions import ValidationError
+
+                raise ValidationError({"track_id": ["Must be a valid integer."]})
 
         if is_owner_or_admin(self, user):
             return base_qs
@@ -507,7 +540,11 @@ class MyStudentEnrollmentListView(OrganizationScopedMixin, generics.ListAPIView)
             )
 
         if membership.role == OrganizationRole.PARENT or getattr(user, "role", None) == Role.PARENT:
-            child_ids = ParentLink.objects.filter(parent=user).values_list("student_id", flat=True)
+            from accounts.tenancy import children_in_organization
+
+            child_ids = children_in_organization(
+                parent=user, organization=self.organization
+            ).values("id")
             return base_qs.filter(user_id__in=child_ids)
 
         if membership.role == OrganizationRole.STUDENT or getattr(user, "role", None) == Role.STUDENT:
@@ -574,9 +611,27 @@ class StudentEnrollmentDetailView(OrganizationScopedMixin, generics.RetrieveUpda
     )
     def patch(self, request, *args, **kwargs):
         enrollment = self.get_object()
+        old_status = enrollment.status
         serializer = self.get_serializer(enrollment, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
         enrollment = serializer.save()
+
+        from audit_logs.models import AuditAction
+        from audit_logs.services import record_event
+        from .models import EnrollmentStatus
+
+        action = (
+            AuditAction.ENROLLMENT_WITHDRAWN
+            if old_status != enrollment.status and enrollment.status == EnrollmentStatus.INACTIVE
+            else AuditAction.ENROLLMENT_UPDATED
+        )
+        record_event(
+            organization=self.organization,
+            actor=request.user,
+            action=action,
+            target=enrollment,
+            metadata={"student_id": enrollment.user_id, "status": enrollment.status},
+        )
 
         from .serializers import StudentDetailSerializer
 
@@ -585,7 +640,6 @@ class StudentEnrollmentDetailView(OrganizationScopedMixin, generics.RetrieveUpda
         ).data
         return Response(body, status=status.HTTP_200_OK)
 
-from .models import OrganizationInvitation
 
 class OrganizationInvitationListCreateView(OrganizationScopedMixin, generics.ListCreateAPIView):
     """/api/organizations/{id}/invitations/"""
@@ -672,6 +726,7 @@ class OrganizationInvitationPreviewView(generics.GenericAPIView):
     """
     permission_classes = [AllowAny]
     serializer_class = OrganizationInvitationPreviewSerializer
+    throttle_scope = "auth_invitation"
 
     @extend_schema(
         responses={
@@ -691,10 +746,15 @@ class OrganizationInvitationPreviewView(generics.GenericAPIView):
         import hashlib
         digest = hashlib.sha256(token.encode()).hexdigest()
 
-        invitation = OrganizationInvitation.objects.filter(
-            organization_id=self.kwargs["organization_pk"],
-            token_digest=digest,
-        ).select_related("organization").first()
+        invitation = (
+            OrganizationInvitation.objects.filter(
+                organization_id=self.kwargs["organization_pk"],
+                organization__is_active=True,
+                token_digest=digest,
+            )
+            .select_related("organization")
+            .first()
+        )
 
         if not invitation:
             return Response(
@@ -702,11 +762,9 @@ class OrganizationInvitationPreviewView(generics.GenericAPIView):
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        if invitation.status == InvitationStatus.PENDING and not invitation.is_valid():
-            invitation.status = InvitationStatus.EXPIRED
-            invitation.save(update_fields=["status"])
-
         data = OrganizationInvitationPreviewSerializer(invitation).data
+        if invitation.status == InvitationStatus.PENDING and not invitation.is_valid():
+            data["status"] = InvitationStatus.EXPIRED
         return Response(data, status=status.HTTP_200_OK)
 
 
@@ -836,11 +894,12 @@ class OrganizationInvitationAcceptView(generics.GenericAPIView):
     """POST /api/organizations/{id}/invitations/accept/"""
     permission_classes = [IsAuthenticated]
     serializer_class = OrganizationInvitationAcceptSerializer
+    throttle_scope = "auth_invitation"
     
     def get_organization(self):
         from django.shortcuts import get_object_or_404
         from .models import Organization
-        return get_object_or_404(Organization, pk=self.kwargs["organization_pk"])
+        return get_object_or_404(Organization, pk=self.kwargs["organization_pk"], is_active=True)
 
     def get_serializer_context(self):
         context = super().get_serializer_context()
@@ -866,12 +925,13 @@ class OrganizationInvitationRegisterView(generics.GenericAPIView):
 
     permission_classes = [AllowAny]
     serializer_class = OrganizationInvitationRegisterSerializer
+    throttle_scope = "auth_invitation"
 
     def get_organization(self):
         from django.shortcuts import get_object_or_404
         from .models import Organization
 
-        return get_object_or_404(Organization, pk=self.kwargs["organization_pk"])
+        return get_object_or_404(Organization, pk=self.kwargs["organization_pk"], is_active=True)
 
     def get_serializer_context(self):
         context = super().get_serializer_context()
@@ -908,4 +968,140 @@ class OrganizationInvitationRegisterView(generics.GenericAPIView):
             "detail": result["detail"],
         }
         return Response(data, status=status.HTTP_201_CREATED)
+
+
+class OrganizationBrandingView(generics.GenericAPIView):
+    """GET/POST/DELETE /api/organizations/{id}/branding/ — persist academy branding in PostgreSQL."""
+
+    permission_classes = [IsAuthenticated]
+    serializer_class = OrganizationSerializer
+
+    def _get_organization_for_member(self, request):
+        from django.shortcuts import get_object_or_404
+        from .models import Organization
+
+        if getattr(request.user, "is_superuser", False):
+            return get_object_or_404(Organization, pk=self.kwargs["pk"], is_active=True)
+        membership = active_membership(user=request.user, organization=self.kwargs["pk"])
+        if not membership:
+            raise PermissionDenied("Not an active member of this organization.")
+        return membership.organization
+
+    def _get_organization_for_manager(self, request):
+        from django.shortcuts import get_object_or_404
+        from .models import Organization
+
+        if getattr(request.user, "is_superuser", False):
+            return get_object_or_404(Organization, pk=self.kwargs["pk"], is_active=True)
+        membership = active_membership(user=request.user, organization=self.kwargs["pk"])
+        if not membership or membership.role not in (OrganizationRole.OWNER, OrganizationRole.ADMIN):
+            raise PermissionDenied("Only an organization owner or administrator can modify academy branding.")
+        return membership.organization
+
+    def _serialize_branding(self, org):
+        has_custom = bool(
+            org.logo_url
+            or (org.primary_color and org.primary_color.lower() != "#044b36")
+            or org.accent_color
+        )
+        if not has_custom:
+            return None
+        return {
+            "academyId": org.id,
+            "academyName": org.name,
+            "logoUrl": org.logo_url or None,
+            "primaryColor": org.primary_color or "#044b36",
+            "accentColor": org.accent_color or None,
+            "updatedAt": org.updated_at.isoformat(),
+        }
+
+    def get(self, request, *args, **kwargs):
+        org = self._get_organization_for_member(request)
+        return Response({"branding": self._serialize_branding(org)}, status=status.HTTP_200_OK)
+
+    def post(self, request, *args, **kwargs):
+        org = self._get_organization_for_manager(request)
+
+        logo_url = request.data.get("logoUrl") if "logoUrl" in request.data else request.data.get("logo_url", org.logo_url)
+        primary_color = (
+            request.data.get("primaryColor")
+            if "primaryColor" in request.data
+            else request.data.get("primary_color", org.primary_color)
+        )
+        accent_color = (
+            request.data.get("accentColor")
+            if "accentColor" in request.data
+            else request.data.get("accent_color", org.accent_color)
+        )
+
+        for field_name, field_val in (
+            ("logoUrl", logo_url),
+            ("primaryColor", primary_color),
+            ("accentColor", accent_color),
+        ):
+            if field_val is not None and not isinstance(field_val, str):
+                return Response(
+                    {field_name: ["Must be a string or null."]},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        serializer = OrganizationSerializer(
+            org,
+            data={
+                "logo_url": logo_url or "",
+                "primary_color": primary_color or "#044b36",
+                "accent_color": accent_color or "",
+            },
+            partial=True,
+            context={"request": request},
+        )
+        serializer.is_valid(raise_exception=True)
+        org = serializer.save()
+
+        from audit_logs.models import AuditAction
+        from audit_logs.services import record_event
+
+        record_event(
+            organization=org,
+            actor=request.user,
+            action=AuditAction.ORGANIZATION_SETTINGS_UPDATED,
+            target=org,
+            metadata={"updated_fields": ["branding"]},
+        )
+
+        return Response(
+            {
+                "success": True,
+                "branding": {
+                    "academyId": org.id,
+                    "academyName": org.name,
+                    "logoUrl": org.logo_url or None,
+                    "primaryColor": org.primary_color or "#044b36",
+                    "accentColor": org.accent_color or None,
+                    "updatedAt": org.updated_at.isoformat(),
+                },
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    def delete(self, request, *args, **kwargs):
+        org = self._get_organization_for_manager(request)
+        org.logo_url = ""
+        org.primary_color = "#044b36"
+        org.accent_color = ""
+        org.save(update_fields=["logo_url", "primary_color", "accent_color", "updated_at"])
+
+        from audit_logs.models import AuditAction
+        from audit_logs.services import record_event
+
+        record_event(
+            organization=org,
+            actor=request.user,
+            action=AuditAction.ORGANIZATION_SETTINGS_UPDATED,
+            target=org,
+            metadata={"updated_fields": ["branding"], "reset": True},
+        )
+
+        return Response({"success": True, "branding": None}, status=status.HTTP_200_OK)
+
 

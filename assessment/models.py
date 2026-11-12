@@ -37,6 +37,7 @@ Decisions worth knowing before reading:
 """
 
 from decimal import Decimal, ROUND_HALF_UP
+import os
 
 from django.core.exceptions import NON_FIELD_ERRORS, ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
@@ -555,7 +556,7 @@ class SessionAssessment(models.Model):
         cannot be created that way — but a half-built object in a test or a shell
         can be in that state, and answering 0.00 for it would be a lie.
         """
-        return average_of(self.scores.values_list("score", flat=True))
+        return average_of([s.score for s in self.scores.all()])
 
     # --- Validation ---------------------------------------------------------
 
@@ -1263,15 +1264,17 @@ class SubmissionStatus(models.TextChoices):
 
 
 def assignment_audio_path(instance, filename):
-    return f"assignments/submissions/{instance.student_id}/audio/{filename}"
+    safe_name = os.path.basename(filename)
+    student_id = getattr(instance, "student_id", None) or getattr(getattr(instance, "submission", None), "student_id", "unknown")
+    return f"assignments/submissions/{student_id}/audio/{safe_name}"
 
 
 def assignment_attachment_path(instance, filename):
-    return f"assignments/submissions/{instance.student_id}/files/{filename}"
+    return f"assignments/submissions/{instance.student_id}/files/{os.path.basename(filename)}"
 
 
 def assignment_resource_path(instance, filename):
-    return f"assignments/resources/{instance.organization_id}/{filename}"
+    return f"assignments/resources/{instance.organization_id}/{os.path.basename(filename)}"
 
 
 class StudentAssignmentQuerySet(models.QuerySet):
@@ -1719,7 +1722,7 @@ class SessionalExamStatus(models.TextChoices):
 
 
 def exam_audio_path(instance, filename):
-    return f"exams/submissions/{instance.submission.student_id}/audio/{filename}"
+    return f"exams/submissions/{instance.submission.student_id}/audio/{os.path.basename(filename)}"
 
 
 class SessionalExamQuerySet(models.QuerySet):

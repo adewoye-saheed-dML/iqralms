@@ -9,7 +9,6 @@ from accounts.tests.factories import LeadTeacherFactory, ParentFactory, StudentF
 from organizations.models import MembershipStatus, OrganizationMembership, OrganizationRole
 from organizations.tests.factories import OrganizationFactory
 
-from notifications.adapters import MockFailingProvider
 from notifications.models import (
     DeliveryChannel,
     DeliveryStatus,
@@ -22,7 +21,11 @@ from notifications.services import (
     create_notification,
     deliver_notification,
 )
-from notifications.tests.factories import NotificationDeliveryFactory, NotificationFactory
+from notifications.tests.factories import (
+    MockFailingProvider,
+    NotificationDeliveryFactory,
+    NotificationFactory,
+)
 
 
 class NotificationTenantIsolationTests(APITestCase):

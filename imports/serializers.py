@@ -18,6 +18,18 @@ class ImportJobValidateSerializer(serializers.Serializer):
             
         return value
 
+    def validate_column_mapping(self, value):
+        if value in (None, ""):
+            return {}
+        if not isinstance(value, dict):
+            raise serializers.ValidationError("column_mapping must be a JSON object.")
+        for key, target in value.items():
+            if not isinstance(key, str) or not isinstance(target, str):
+                raise serializers.ValidationError(
+                    "column_mapping keys and values must be strings."
+                )
+        return value
+
 class ImportJobResponseSerializer(serializers.ModelSerializer):
     class Meta:
         model = ImportJob

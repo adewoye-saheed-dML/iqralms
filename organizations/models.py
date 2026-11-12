@@ -157,6 +157,26 @@ class Organization(models.Model):
         default="USD",
         help_text="Operating currency for tuition and billing (e.g. USD, EUR, GBP, NGN).",
     )
+    logo_url = models.TextField(
+        blank=True,
+        default="",
+        db_default="",
+        help_text="Academy custom logo or icon URL/data URI.",
+    )
+    primary_color = models.CharField(
+        max_length=16,
+        blank=True,
+        default="#044b36",
+        db_default="#044b36",
+        help_text="Academy primary display hex color (e.g. #044b36).",
+    )
+    accent_color = models.CharField(
+        max_length=16,
+        blank=True,
+        default="",
+        db_default="",
+        help_text="Optional secondary accent hex color.",
+    )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

@@ -225,4 +225,38 @@ class LearningMaterialAPITests(APITestCase):
         self.assertEqual(res_exe.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("file", res_exe.data)
 
+    def test_fake_pdf_magic_bytes_rejected_and_inactive_hidden_from_students(self):
+        self.client.force_authenticate(user=self.owner)
+        fake_pdf = SimpleUploadedFile("spoofed.pdf", b"<html><script>alert(1)</script></html>", content_type="application/pdf")
+        res_bad = self.client.post(
+            self.url,
+            {"title": "Fake PDF", "material_type": MaterialType.PDF, "track": self.track.pk, "file": fake_pdf},
+            format="multipart",
+        )
+        self.assertEqual(res_bad.status_code, status.HTTP_400_BAD_REQUEST)
+
+        inactive = LearningMaterial.objects.create(
+            organization=self.organization,
+            title="Hidden Draft",
+            material_type=MaterialType.TEXT,
+            content_text="Draft only",
+            is_active=False,
+        )
+        self.client.force_authenticate(user=self.student)
+        res_list = self.client.get(f"{self.url}?is_active=false")
+        self.assertEqual(res_list.status_code, status.HTTP_200_OK)
+        self.assertFalse(any(row["id"] == inactive.pk for row in res_list.data))
+
+        detail_url = reverse(
+            "curriculum:academy-material-detail",
+            kwargs={"organization_pk": self.organization.pk, "pk": inactive.pk},
+        )
+        self.assertEqual(self.client.get(detail_url).status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_invalid_track_query_param_returns_400(self):
+        self.client.force_authenticate(user=self.student)
+        level_url = reverse("curriculum:academy-level-list", kwargs={"organization_pk": self.organization.pk})
+        res = self.client.get(f"{level_url}?track=not-an-int")
+        self.assertEqual(res.status_code, status.HTTP_400_BAD_REQUEST)
+
 

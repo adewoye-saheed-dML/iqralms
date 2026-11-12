@@ -1,14 +1,17 @@
 import csv
 import io
+import logging
 import re
 from typing import Any
 
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import transaction
+from django.db.models.functions import Lower
 from django.utils import timezone
 
 from accounts.models import Role, User, ParentLink
+from accounts.utils import generate_unique_username_from_email
 from accounts.validators import validate_iana_timezone
 from organizations.models import (
     MembershipStatus,
@@ -21,6 +24,12 @@ from .models import ImportJob, ImportKind, ImportStatus
 
 import openpyxl
 
+logger = logging.getLogger(__name__)
+
+MAX_IMPORT_ROWS = 2000
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
 def parse_import_file(file_obj, file_name: str) -> list[dict]:
     rows = []
     if file_name.lower().endswith('.csv'):
@@ -28,25 +37,32 @@ def parse_import_file(file_obj, file_name: str) -> list[dict]:
         reader = csv.DictReader(wrapper)
         for row in reader:
             rows.append(row)
-        wrapper.detach() # Don't close the underlying file
+            if len(rows) > MAX_IMPORT_ROWS:
+                wrapper.detach()
+                raise ValueError(f"Import file exceeds the maximum limit of {MAX_IMPORT_ROWS} rows.")
+        wrapper.detach()
     elif file_name.lower().endswith('.xlsx'):
-        wb = openpyxl.load_workbook(file_obj, data_only=True)
-        sheet = wb.active
-        headers = None
-        for row in sheet.iter_rows(values_only=True):
-            if headers is None:
-                headers = [str(cell).strip() if cell else f"col_{i}" for i, cell in enumerate(row)]
-                continue
-            
-            # Skip completely empty rows
-            if not any(row):
-                continue
-                
-            row_dict = {headers[i]: cell for i, cell in enumerate(row) if i < len(headers)}
-            rows.append(row_dict)
+        wb = openpyxl.load_workbook(file_obj, read_only=True, data_only=True)
+        try:
+            sheet = wb.active
+            headers = None
+            for row in sheet.iter_rows(values_only=True):
+                if headers is None:
+                    headers = [str(cell).strip() if cell else f"col_{i}" for i, cell in enumerate(row)]
+                    continue
+
+                if not any(row):
+                    continue
+
+                row_dict = {headers[i]: cell for i, cell in enumerate(row) if i < len(headers)}
+                rows.append(row_dict)
+                if len(rows) > MAX_IMPORT_ROWS:
+                    raise ValueError(f"Import file exceeds the maximum limit of {MAX_IMPORT_ROWS} rows.")
+        finally:
+            wb.close()
     else:
         raise ValueError(f"Unsupported file format for {file_name}")
-        
+
     return rows
 
 def normalize_email(email: str) -> str:
@@ -99,11 +115,7 @@ class ImportValidator:
         })
 
     def validate(self):
-        # We need a quick way to check if an email exists globally and in academy.
-        # But for large files, doing individual DB queries is bad.
-        # However, Phase 10 spec says "File size limit" and we can just query them in one go if needed.
-        # But actually, doing single queries is fine if the row count is small.
-        # Let's prefetch all existing users matching these emails.
+        # Pre-fetch existing users and memberships in one batch per table.
         all_emails = set()
         for r in self.raw_rows:
             mapped = self._apply_mapping(r)
@@ -112,13 +124,16 @@ class ImportValidator:
                 all_emails.add(email)
             if self.job.kind == ImportKind.STUDENTS:
                 p_email = normalize_email(mapped.get("parent_email", ""))
-                if p_email: all_emails.add(p_email)
+                if p_email:
+                    all_emails.add(p_email)
             elif self.job.kind == ImportKind.PARENTS:
                 c_email = normalize_email(mapped.get("child_email", ""))
-                if c_email: all_emails.add(c_email)
+                if c_email:
+                    all_emails.add(c_email)
 
-        # Pre-fetch existing users and their memberships in THIS academy
-        users_qs = User.objects.filter(email__in=all_emails)
+        users_qs = User.objects.annotate(email_lower=Lower("email")).filter(
+            email_lower__in=all_emails
+        )
         existing_users = {}
         ambiguous_emails = set()
         for u in users_qs:
@@ -127,21 +142,24 @@ class ImportValidator:
                 ambiguous_emails.add(norm_e)
             else:
                 existing_users[norm_e] = u
-                
+
+        matched_user_ids = [u.id for u in existing_users.values()]
         existing_memberships = {
-            m.user_id: m for m in 
-            OrganizationMembership.objects.filter(
-                organization_id=self.job.organization_id, 
-                user__email__in=all_emails
+            m.user_id: m
+            for m in OrganizationMembership.objects.filter(
+                organization_id=self.job.organization_id,
+                user_id__in=matched_user_ids,
             )
         }
 
         existing_pending_invitations = set(
-            OrganizationInvitation.objects.filter(
+            OrganizationInvitation.objects.annotate(email_lower=Lower("email"))
+            .filter(
                 organization_id=self.job.organization_id,
-                email__in=all_emails,
+                email_lower__in=all_emails,
                 status=InvitationStatus.PENDING,
-            ).values_list("email", flat=True)
+            )
+            .values_list("email_lower", flat=True)
         )
         
         for idx, raw_row in enumerate(self.raw_rows, start=1):
@@ -185,6 +203,27 @@ class ImportValidator:
         ambiguous_emails: set,
         existing_pending_invitations: set,
     ):
+        for field_name, val in row.items():
+            if isinstance(val, str) and val and val.startswith(_FORMULA_PREFIXES):
+                self._add_error(
+                    idx,
+                    field_name,
+                    "unsafe_formula",
+                    "Cell value cannot start with a spreadsheet formula prefix (=, +, -, @).",
+                )
+                return
+
+        for name_field in ("first_name", "last_name"):
+            name_val = row.get(name_field, "")
+            if name_val and len(name_val) > 150:
+                self._add_error(
+                    idx,
+                    name_field,
+                    "max_length_exceeded",
+                    f"{name_field} cannot exceed 150 characters.",
+                )
+                return
+
         # 1. Required fields
         email = normalize_email(row.get("email", ""))
         if not email:
@@ -412,20 +451,35 @@ def commit_import(job: ImportJob):
                     g_role = Role.PARENT
                     o_role = OrganizationRole.PARENT
 
-                # Create or get user
-                user, created = User.objects.get_or_create(
-                    email=email,
-                    defaults={
-                        "username": email,
-                        "first_name": row.get("first_name", ""),
-                        "last_name": row.get("last_name", ""),
-                        "timezone": row.get("timezone", "UTC"),
-                        "role": g_role,
-                        "date_of_birth": row.get("date_of_birth") if row.get("date_of_birth") else None,
-                    }
-                )
+                raw_dob = row.get("date_of_birth") or None
+                parsed_dob = None
+                if raw_dob:
+                    import datetime as _dt
+                    parsed_dob = (
+                        _dt.date.fromisoformat(raw_dob)
+                        if isinstance(raw_dob, str)
+                        else raw_dob
+                    )
 
-                if created:
+                # Create or get user (case-insensitive lookup matches ImportValidator)
+                user = User.objects.filter(email__iexact=email).first()
+                if user is None:
+                    user = User(
+                        username=generate_unique_username_from_email(email, user_model=User),
+                        email=email,
+                        first_name=row.get("first_name", "")[:150],
+                        last_name=row.get("last_name", "")[:150],
+                        timezone=row.get("timezone", "UTC"),
+                        role=g_role,
+                        date_of_birth=parsed_dob,
+                        is_minor=(
+                            User.minor_from_date_of_birth(parsed_dob)
+                            if parsed_dob and g_role == Role.STUDENT
+                            else False
+                        ),
+                    )
+                    user.set_unusable_password()
+                    user.save()
                     created_users += 1
                 else:
                     reused_users += 1
@@ -462,14 +516,14 @@ def commit_import(job: ImportJob):
                 # Parent links
                 if job.kind == ImportKind.STUDENTS and row.get("parent_email"):
                     parent_email = normalize_email(row.get("parent_email"))
-                    parent = User.objects.get(email=parent_email)
+                    parent = User.objects.get(email__iexact=parent_email)
                     _, link_created = ParentLink.objects.get_or_create(student=user, parent=parent)
                     if link_created:
                         created_parent_links += 1
 
                 elif job.kind == ImportKind.PARENTS and row.get("child_email"):
                     child_email = normalize_email(row.get("child_email"))
-                    child = User.objects.get(email=child_email)
+                    child = User.objects.get(email__iexact=child_email)
                     _, link_created = ParentLink.objects.get_or_create(student=child, parent=user)
                     if link_created:
                         created_parent_links += 1
@@ -481,7 +535,13 @@ def commit_import(job: ImportJob):
             job.save()
 
     except Exception as e:
+        logger.exception("Import commit failed for job %s", job.id)
         job.status = ImportStatus.FAILED
-        job.error_report.append({"fatal": str(e)})
+        safe_msg = (
+            str(e)
+            if isinstance(e, ValidationError)
+            else "Import commit failed due to an unexpected error."
+        )
+        job.error_report.append({"fatal": safe_msg})
         job.save()
         raise e

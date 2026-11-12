@@ -18,13 +18,19 @@ class IsStudent(BasePermission):
         user = request.user
         if not (user and user.is_authenticated):
             return False
-        if user.role == Role.STUDENT:
-            return True
         membership = getattr(view, "caller_membership", None)
-        if membership:
+        if membership is not None:
             from organizations.models import OrganizationRole
-            return membership.role == OrganizationRole.STUDENT
-        return False
+            if membership.role == OrganizationRole.STUDENT:
+                return True
+            if membership.role in {
+                OrganizationRole.OWNER,
+                OrganizationRole.ADMIN,
+                OrganizationRole.TEACHER,
+                OrganizationRole.PARENT,
+            }:
+                return False
+        return user.role == Role.STUDENT
 
 
 class IsTeacher(BasePermission):
@@ -34,6 +40,11 @@ class IsTeacher(BasePermission):
         user = request.user
         if not (user and user.is_authenticated):
             return False
+        membership = getattr(view, "caller_membership", None)
+        if membership is not None:
+            from organizations.models import OrganizationRole
+            if membership.role in {OrganizationRole.STUDENT, OrganizationRole.PARENT}:
+                return False
         if getattr(user, "is_teacher", False):
             return True
         from organizations.permissions import is_teacher
@@ -47,13 +58,18 @@ class IsStudentOrParent(BasePermission):
         user = request.user
         if not (user and user.is_authenticated):
             return False
-        if user.role in {Role.STUDENT, Role.PARENT}:
-            return True
         membership = getattr(view, "caller_membership", None)
-        if membership:
+        if membership is not None:
             from organizations.models import OrganizationRole
-            return membership.role in {OrganizationRole.STUDENT, OrganizationRole.PARENT}
-        return False
+            if membership.role in {OrganizationRole.STUDENT, OrganizationRole.PARENT}:
+                return True
+            if membership.role in {
+                OrganizationRole.OWNER,
+                OrganizationRole.ADMIN,
+                OrganizationRole.TEACHER,
+            }:
+                return False
+        return user.role in {Role.STUDENT, Role.PARENT}
 
 
 class IsLeadTeacher(BasePermission):
@@ -94,6 +110,11 @@ class CanManageAvailability(BasePermission):
         user = request.user
         if not (user and user.is_authenticated):
             return False
+        membership = getattr(view, "caller_membership", None)
+        if membership is not None:
+            from organizations.models import OrganizationRole
+            if membership.role in {OrganizationRole.STUDENT, OrganizationRole.PARENT}:
+                return False
         if getattr(user, "is_teacher", False):
             return True
         from organizations.permissions import is_teacher

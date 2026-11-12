@@ -1053,3 +1053,79 @@ class InvitationLifecycleAPITests(TenantWorld):
         invitation.refresh_from_db()
         self.assertEqual(invitation.status, InvitationStatus.PENDING)
         self.assertIsNone(invitation.accepted_at)
+
+
+class OrganizationBrandingAPITests(TenantWorld):
+    """GET/POST/DELETE /api/organizations/{id}/branding/ — database-backed branding."""
+
+    def branding_url(self, organization):
+        return reverse("organizations:organization-branding", args=[organization.pk])
+
+    def test_owner_can_save_and_reset_academy_branding(self):
+        post_resp = self.as_user(self.owner_a).post(
+            self.branding_url(self.org_a),
+            {
+                "primaryColor": "#059669",
+                "logoUrl": "https://cdn.iqralms.com/logo.png",
+            },
+            format="json",
+        )
+        self.assertEqual(post_resp.status_code, status.HTTP_200_OK)
+        self.org_a.refresh_from_db()
+        self.assertEqual(self.org_a.primary_color, "#059669")
+        self.assertEqual(self.org_a.logo_url, "https://cdn.iqralms.com/logo.png")
+
+        # Teacher in the same academy can read the branding
+        get_resp = self.as_user(self.teacher_a).get(self.branding_url(self.org_a))
+        self.assertEqual(get_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(get_resp.data["branding"]["primaryColor"], "#059669")
+        self.assertEqual(
+            get_resp.data["branding"]["logoUrl"],
+            "https://cdn.iqralms.com/logo.png",
+        )
+
+        # Owner resets branding
+        del_resp = self.as_user(self.owner_a).delete(self.branding_url(self.org_a))
+        self.assertEqual(del_resp.status_code, status.HTTP_200_OK)
+        self.org_a.refresh_from_db()
+        self.assertEqual(self.org_a.logo_url, "")
+        self.assertEqual(self.org_a.primary_color, "#044b36")
+
+    def test_teacher_cannot_modify_academy_branding(self):
+        resp = self.as_user(self.teacher_a).post(
+            self.branding_url(self.org_a),
+            {"primaryColor": "#b91c1c"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_branding_rejects_svg_and_non_string_and_records_audit_log(self):
+        from audit_logs.models import AuditAction, AuditLog
+
+        bad_resp = self.as_user(self.owner_a).post(
+            self.branding_url(self.org_a),
+            {"logoUrl": "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="},
+            format="json",
+        )
+        self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        non_str_resp = self.as_user(self.owner_a).post(
+            self.branding_url(self.org_a),
+            {"logoUrl": ["not-a-string"]},
+            format="json",
+        )
+        self.assertEqual(non_str_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        ok_resp = self.as_user(self.owner_a).post(
+            self.branding_url(self.org_a),
+            {"primaryColor": "#112233"},
+            format="json",
+        )
+        self.assertEqual(ok_resp.status_code, status.HTTP_200_OK)
+        self.assertTrue(
+            AuditLog.objects.filter(
+                organization=self.org_a,
+                action=AuditAction.ORGANIZATION_SETTINGS_UPDATED,
+            ).exists()
+        )
+

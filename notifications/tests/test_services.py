@@ -15,7 +15,7 @@ from organizations.tests.factories import OrganizationFactory
 from scheduling.models import BookingStatus
 from scheduling.tests.factories import BookingFactory
 
-from notifications.adapters import MockFailingProvider
+from notifications.tests.factories import MockFailingProvider
 from notifications.models import (
     DeliveryChannel,
     DeliveryStatus,

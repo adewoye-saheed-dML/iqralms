@@ -4,7 +4,7 @@ import logging
 from typing import List, Optional
 
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone as dj_timezone
 
 from organizations.models import MembershipStatus, OrganizationMembership, active_membership
@@ -84,7 +84,7 @@ def deliver_notification(
         logger.exception("Unexpected exception in provider adapter %s: %s", provider.provider_name, exc)
         delivery.status = DeliveryStatus.FAILED
         delivery.error_code = "PROVIDER_EXCEPTION"
-        delivery.error_message = str(exc)
+        delivery.error_message = "Delivery provider encountered an internal error."
 
     delivery.save(
         update_fields=[
@@ -137,19 +137,29 @@ def create_notification(
 
     clean_payload = dict(payload) if payload else {}
 
-    with transaction.atomic():
-        notification = Notification(
-            organization=organization,
-            event_type=event_type,
-            recipient=recipient,
-            title=title.strip(),
-            summary=summary.strip(),
-            payload=clean_payload,
-            idempotency_key=idempotency_key,
-        )
-        notification.full_clean()
-        notification.save()
-        notification._was_created = True
+    try:
+        with transaction.atomic():
+            notification = Notification(
+                organization=organization,
+                event_type=event_type,
+                recipient=recipient,
+                title=title.strip(),
+                summary=summary.strip(),
+                payload=clean_payload,
+                idempotency_key=idempotency_key,
+            )
+            notification.full_clean()
+            notification.save()
+            notification._was_created = True
+    except IntegrityError:
+        if idempotency_key:
+            existing = Notification.objects.filter(
+                organization=organization, idempotency_key=idempotency_key
+            ).first()
+            if existing is not None:
+                existing._was_created = False
+                return existing
+        raise
 
     # Dispatch delivery attempts if requested
     if channels:
@@ -210,7 +220,12 @@ def notify_booking_confirmed(
         notifications.append(notif)
 
     # 2. Linked active parents
-    for link in getattr(student, "parent_links", []).all() if hasattr(student, "parent_links") else []:
+    parent_links = (
+        student.parent_links.select_related("parent").all()
+        if hasattr(student, "parent_links")
+        else []
+    )
+    for link in parent_links:
         parent = link.parent
         if active_membership(user=parent, organization=org):
             notif = create_notification(
@@ -581,7 +596,7 @@ def send_invitation_email(
         )
         delivery.status = "failed"
         delivery.error_code = "SMTP_ERROR"
-        delivery.error_message = str(exc)
+        delivery.error_message = "Email delivery failed."
 
     delivery.save(
         update_fields=[

@@ -53,7 +53,7 @@ from django.http import FileResponse, Http404
 from django.shortcuts import get_object_or_404
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema
 from rest_framework import generics, status
-from rest_framework.exceptions import APIException
+from rest_framework.exceptions import APIException, ValidationError
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
@@ -61,6 +61,7 @@ from rest_framework.views import APIView
 
 from accounts.models import Role
 from accounts.tenancy import children_in_organization
+from organizations.models import OrganizationRole
 from organizations.permissions import IsOrganizationMember
 from organizations.views import OrganizationScopedMixin
 
@@ -321,9 +322,13 @@ class AcademyLevelListCreateView(AcademyLevelScopedView, generics.ListCreateAPIV
         levels = super().get_queryset()
         track = self.request.query_params.get("track")
         if track:
+            try:
+                track_id = int(track)
+            except (ValueError, TypeError):
+                raise ValidationError({"track": ["Must be a valid track ID."]})
             # Already scoped to this academy, so a foreign track id narrows the
             # list to nothing rather than widening it.
-            levels = levels.filter(track_id=track)
+            levels = levels.filter(track_id=track_id)
         return levels
 
     def get_serializer_class(self):
@@ -899,7 +904,10 @@ class AcademyPlacementAudioURLView(
 
     def get_queryset(self):
         placements = super().get_queryset()
-        if self.request.user.role == Role.STUDENT:
+        membership = getattr(self, "caller_membership", None)
+        if self.request.user.role == Role.STUDENT or (
+            membership is not None and membership.role == OrganizationRole.STUDENT
+        ):
             return placements.filter(student=self.request.user)
         # Lead teacher of this academy: any of this academy's placements, because
         # reviewing them is the job.
@@ -1009,11 +1017,17 @@ class PlacementAudioDownloadView(APIView):
             raise Http404("That recitation sample is no longer the current one.")
 
         # Streamed from private storage, never from a public route.
-        return FileResponse(
-            audio.storage.open(audio.name, "rb"),
+        try:
+            file_handle = audio.storage.open(audio.name, "rb")
+        except FileNotFoundError:
+            raise Http404("Recitation sample file not found.")
+        response = FileResponse(
+            file_handle,
             as_attachment=False,
             filename=os.path.basename(audio.name),
         )
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
 
 
 class AcademyLearningMaterialListCreateView(AcademyScopedView, generics.ListCreateAPIView):
@@ -1039,35 +1053,43 @@ class AcademyLearningMaterialListCreateView(AcademyScopedView, generics.ListCrea
             organization=self.organization
         ).select_related("track", "level", "uploaded_by")
 
+        membership = getattr(self, "caller_membership", None)
+        is_manager = bool(membership and membership.role in {OrganizationRole.OWNER, OrganizationRole.ADMIN})
+        if not is_manager:
+            qs = qs.filter(is_active=True)
+
         track_id = self.request.query_params.get("track_id") or self.request.query_params.get("track")
         if track_id:
             try:
-                include_general = self.request.query_params.get("include_general", "true").lower() == "true"
-                if include_general:
-                    qs = qs.filter(Q(track_id=int(track_id)) | Q(track__isnull=True))
-                else:
-                    qs = qs.filter(track_id=int(track_id))
+                parsed_track_id = int(track_id)
             except (ValueError, TypeError):
-                pass
+                raise ValidationError({"track_id": ["Must be a valid integer."]})
+            include_general = self.request.query_params.get("include_general", "true").lower() == "true"
+            if include_general:
+                qs = qs.filter(Q(track_id=parsed_track_id) | Q(track__isnull=True))
+            else:
+                qs = qs.filter(track_id=parsed_track_id)
 
         level_id = self.request.query_params.get("level_id") or self.request.query_params.get("level")
         if level_id:
             try:
-                include_track_general = self.request.query_params.get("include_general", "true").lower() == "true"
-                if include_track_general:
-                    qs = qs.filter(Q(level_id=int(level_id)) | Q(level__isnull=True))
-                else:
-                    qs = qs.filter(level_id=int(level_id))
+                parsed_level_id = int(level_id)
             except (ValueError, TypeError):
-                pass
+                raise ValidationError({"level_id": ["Must be a valid integer."]})
+            include_track_general = self.request.query_params.get("include_general", "true").lower() == "true"
+            if include_track_general:
+                qs = qs.filter(Q(level_id=parsed_level_id) | Q(level__isnull=True))
+            else:
+                qs = qs.filter(level_id=parsed_level_id)
 
         material_type = self.request.query_params.get("material_type") or self.request.query_params.get("type")
         if material_type:
             qs = qs.filter(material_type=material_type)
 
-        is_active = self.request.query_params.get("is_active")
-        if is_active is not None:
-            qs = qs.filter(is_active=(is_active.lower() in ["true", "1"]))
+        if is_manager:
+            is_active = self.request.query_params.get("is_active")
+            if is_active is not None:
+                qs = qs.filter(is_active=(is_active.lower() in ["true", "1"]))
 
         return qs
 
@@ -1109,22 +1131,24 @@ class AcademyLearningMaterialDetailView(AcademyScopedView, generics.RetrieveUpda
         return LearningMaterialSerializer
 
     def get_queryset(self):
-        return LearningMaterial.objects.filter(
+        qs = LearningMaterial.objects.filter(
             organization=self.organization
         ).select_related("track", "level", "uploaded_by")
+        membership = getattr(self, "caller_membership", None)
+        if not (membership and membership.role in {OrganizationRole.OWNER, OrganizationRole.ADMIN}):
+            qs = qs.filter(is_active=True)
+        return qs
 
     def perform_update(self, serializer):
-        from rest_framework.exceptions import ValidationError
         from .services import DEFAULT_QURAN_MUSHAF_IDENTIFIER
 
-        if self.get_object().content_text == DEFAULT_QURAN_MUSHAF_IDENTIFIER:
+        if serializer.instance.content_text == DEFAULT_QURAN_MUSHAF_IDENTIFIER:
             raise ValidationError({
                 "detail": "The Noble Quran Mushaf is the sacred, unalterable word of Allah and cannot be edited."
             })
         serializer.save()
 
     def perform_destroy(self, instance):
-        from rest_framework.exceptions import ValidationError
         from .services import DEFAULT_QURAN_MUSHAF_IDENTIFIER
 
         if instance.content_text == DEFAULT_QURAN_MUSHAF_IDENTIFIER:
@@ -1157,13 +1181,6 @@ class QueryParamTokenAuthentication(TokenAuthentication):
                 return self.authenticate_credentials(parts[1].strip())
             elif len(parts) == 1 and parts[0].lower() not in ["null", "undefined"]:
                 return self.authenticate_credentials(parts[0].strip())
-
-        try:
-            auth = super().authenticate(request)
-            if auth is not None:
-                return auth
-        except Exception:
-            pass
 
         # 2. Check query params across common naming conventions
         token = None
@@ -1234,17 +1251,19 @@ class AcademyLearningMaterialFileView(AcademyScopedView, APIView):
     permission_classes = [IsAuthenticated, IsOrganizationMember]
 
     def get(self, request, *args, **kwargs):
-        material = get_object_or_404(
-            LearningMaterial,
-            organization=self.organization,
-            pk=kwargs["pk"],
-        )
+        filters = {"organization": self.organization, "pk": kwargs["pk"]}
+        membership = getattr(self, "caller_membership", None)
+        if not (membership and membership.role in {OrganizationRole.OWNER, OrganizationRole.ADMIN}):
+            filters["is_active"] = True
+        material = get_object_or_404(LearningMaterial, **filters)
         if not material.file:
             raise Http404("No file attached to this material.")
 
         try:
             file_handle = material.file.open("rb")
-            return FileResponse(file_handle, filename=os.path.basename(material.file.name))
+            response = FileResponse(file_handle, filename=os.path.basename(material.file.name))
+            response["X-Content-Type-Options"] = "nosniff"
+            return response
         except FileNotFoundError:
             raise Http404("Material file not found on disk.")
 

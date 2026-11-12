@@ -144,17 +144,24 @@ def get_student_learning_space(
     and teachers who only teach certain subjects cannot see assessments or progress
     for subjects they do not offer to the student.
     """
+    from accounts.tenancy import children_in_organization
+
     membership = active_membership(user=caller_user, organization=organization)
-    is_manager = (
-        (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN])
-        or caller_user.role == Role.LEAD
+    is_manager = bool(
+        membership
+        and (
+            membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+            or (membership.role == OrganizationRole.TEACHER and caller_user.role == Role.LEAD)
+        )
     )
-    is_teacher = (
-        (membership and membership.role == OrganizationRole.TEACHER)
-        or caller_user.role in [Role.LEAD, Role.SUB]
+    is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
+    is_student = caller_user.id == student.id
+    is_parent = (
+        caller_user.role == Role.PARENT
+        and children_in_organization(parent=caller_user, organization=organization)
+        .filter(pk=student.pk)
+        .exists()
     )
-    is_student = (caller_user.id == student.id)
-    is_parent = ParentLink.objects.filter(parent=caller_user, student=student).exists()
 
     if not (is_manager or is_student or is_parent or is_teacher):
         raise PermissionDenied("You do not have permission to view this student's learning space.")

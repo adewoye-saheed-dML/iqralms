@@ -1,12 +1,14 @@
 """Tuition payment services and webhook processor (Phase 9b)."""
 
+import hashlib
+import json
 import logging
 import uuid
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, Optional, Tuple
 
 from django.core.exceptions import PermissionDenied, ValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from accounts.models import Role, User
@@ -257,19 +259,56 @@ def verify_family_payment(reference: str, client: Optional[PaystackClient] = Non
     return client.verify_transaction(reference)
 
 
+def build_webhook_event_id(event_type: Optional[str], payload: Dict[str, Any], data: Dict[str, Any]) -> str:
+    """Build a deterministic webhook event identifier within the 100-char DB limit."""
+    raw_id = payload.get("id") or data.get("id")
+    if raw_id:
+        candidate = str(raw_id).strip()
+        if len(candidate) <= 100:
+            return candidate
+        digest = hashlib.sha256(candidate.encode("utf-8")).hexdigest()[:32]
+        return f"id_{digest}"
+
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:24]
+    ref = str(data.get("reference") or data.get("subscription_code") or "no_ref")
+    prefix = f"{event_type or 'event'}_{ref}"[: 100 - len(digest) - 1]
+    return f"{prefix}_{digest}"
+
+
+def _record_payment_webhook_event(event_id: str, event_type: str, payload: Dict[str, Any]) -> bool:
+    """Persist a PaymentWebhookEvent safely under concurrent delivery. Returns False on duplicate."""
+    try:
+        with transaction.atomic():
+            PaymentWebhookEvent.objects.create(
+                event_id=event_id,
+                event_type=event_type or "unknown",
+                payload=payload,
+            )
+        return True
+    except IntegrityError:
+        logger.info("Tuition webhook event %s already recorded concurrently.", event_id)
+        return False
+
+
 @transaction.atomic
 def process_tuition_webhook(payload: Dict[str, Any]) -> Tuple[bool, str]:
     """Process Paystack tuition webhook event.
 
-    Ensures at-most-once processing and adheres to Phase 9 rules:
+    Ensures at-most-once processing:
     - Only charge.success moves FamilyPayment to paid.
-    - If reference not matched, logs and exits without creating records.
-    - Re-delivery is idempotent.
+    - If reference not matched, logs and exits without creating payment records.
+    - Re-delivery is idempotent and concurrent-safe.
     """
     event_type = payload.get("event")
-    data = payload.get("data", {})
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        logger.warning("Tuition webhook payload missing valid data object.")
+        return False, "invalid_payload"
 
-    event_id = str(payload.get("id") or data.get("id") or f"{event_type}_{data.get('reference')}")
+    event_id = build_webhook_event_id(event_type, payload, data)
+
     if PaymentWebhookEvent.objects.filter(event_id=event_id).exists():
         logger.info("Tuition webhook event %s already processed; ignoring.", event_id)
         return True, "already_processed"
@@ -279,20 +318,44 @@ def process_tuition_webhook(payload: Dict[str, Any]) -> Tuple[bool, str]:
         logger.warning("Tuition webhook missing transaction reference.")
         return False, "missing_reference"
 
-    payment = FamilyPayment.objects.filter(paystack_reference=reference).first()
+    payment = FamilyPayment.objects.select_for_update().filter(paystack_reference=reference).first()
     if not payment:
         logger.warning("No FamilyPayment found for reference '%s'. Exiting without creating record.", reference)
-        PaymentWebhookEvent.objects.create(
-            event_id=event_id,
-            event_type=event_type,
-            payload=payload,
-        )
+        if not _record_payment_webhook_event(event_id, event_type, payload):
+            return True, "already_processed"
         return False, "payment_not_found"
 
     if event_type == "charge.success":
         if payment.status == FamilyPaymentStatus.PAID:
             logger.info("Payment %s already marked paid; idempotent return.", payment.pk)
         else:
+            tx_status = data.get("status")
+            if tx_status is not None and str(tx_status).lower() != "success":
+                logger.warning("Tuition webhook charge.success has non-success status '%s'.", tx_status)
+                return False, "status_mismatch"
+
+            paid_amount = data.get("amount")
+            paid_currency = data.get("currency")
+            expected_subunit = int((payment.amount * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+            if paid_amount is not None:
+                try:
+                    paid_subunit = int(paid_amount)
+                except (TypeError, ValueError):
+                    logger.error("Invalid webhook amount %r for payment %s", paid_amount, payment.pk)
+                    return False, "invalid_amount"
+                if paid_subunit < expected_subunit:
+                    logger.error(
+                        "Webhook amount mismatch for payment %s: expected %s, got %s",
+                        payment.pk, expected_subunit, paid_subunit,
+                    )
+                    return False, "amount_mismatch"
+            if paid_currency and str(paid_currency).upper() != (payment.currency or "").upper():
+                logger.error(
+                    "Webhook currency mismatch for payment %s: expected %s, got %s",
+                    payment.pk, payment.currency, paid_currency,
+                )
+                return False, "currency_mismatch"
+
             payment.status = FamilyPaymentStatus.PAID
             payment.paid_at = timezone.now()
             payment.raw_webhook_payload = payload
@@ -305,9 +368,6 @@ def process_tuition_webhook(payload: Dict[str, Any]) -> Tuple[bool, str]:
             payment.save(update_fields=["status"])
             logger.info("Payment %s marked failed via webhook.", payment.pk)
 
-    PaymentWebhookEvent.objects.create(
-        event_id=event_id,
-        event_type=event_type,
-        payload=payload,
-    )
+    if not _record_payment_webhook_event(event_id, event_type, payload):
+        return True, "already_processed"
     return True, "processed"

@@ -23,8 +23,14 @@ criteria and the 1-5 scale all live in ``SessionAssessment``/``AssessmentScore``
 and are surfaced from there, so the API and a direct ORM write cannot disagree.
 """
 
+from decimal import Decimal, InvalidOperation
+import json
+import logging
+import os
+
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
+from django.urls import NoReverseMatch, reverse
 from django.utils import timezone as dj_timezone
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
@@ -33,6 +39,104 @@ from accounts.models import Role, User
 from accounts.utils import to_user_timezone
 from curriculum.models import Level, Track
 from curriculum.serializers import LevelSerializer
+from curriculum.validators import validate_placement_audio
+
+logger = logging.getLogger(__name__)
+
+MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+ALLOWED_DOCUMENT_EXTENSIONS = frozenset({
+    ".pdf", ".epub", ".mobi",
+    ".doc", ".docx", ".txt", ".rtf",
+    ".jpg", ".jpeg", ".png", ".webp",
+    ".mp3", ".m4a", ".wav", ".ogg", ".webm", ".flac",
+})
+DANGEROUS_UPLOAD_EXTENSIONS = frozenset({
+    ".html", ".htm", ".xhtml", ".svg", ".xml",
+    ".exe", ".bat", ".cmd", ".sh", ".bash", ".bin",
+    ".py", ".pyw", ".php", ".js", ".jsx", ".ts", ".tsx",
+    ".vbs", ".ps1", ".jar", ".msi", ".dll", ".so",
+})
+
+
+def _validate_safe_upload(value):
+    if not value:
+        return value
+    size = getattr(value, "size", None)
+    if size is not None:
+        if size == 0:
+            raise serializers.ValidationError("Uploaded file cannot be empty.")
+        if size > MAX_ATTACHMENT_BYTES:
+            raise serializers.ValidationError(
+                f"File size exceeds maximum permitted limit of {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB."
+            )
+    name = getattr(value, "name", "")
+    ext = os.path.splitext(name)[1].lower() if name else ""
+    if name and (not ext or ext in DANGEROUS_UPLOAD_EXTENSIONS or ext not in ALLOWED_DOCUMENT_EXTENSIONS):
+        raise serializers.ValidationError(
+            f"File extension '{ext or '(none)'}' is not permitted."
+        )
+    if hasattr(value, "read") and hasattr(value, "seek"):
+        try:
+            head = value.read(512)
+            value.seek(0)
+        except (OSError, ValueError) as exc:
+            raise serializers.ValidationError("Uploaded file could not be read.") from exc
+        if isinstance(head, bytes):
+            if not head:
+                raise serializers.ValidationError("Uploaded file cannot be empty.")
+            head_lower = head.lstrip().lower()
+            if head_lower.startswith((b"<!doctype html", b"<html", b"<script", b"<svg", b"<?xml", b"<?php")):
+                raise serializers.ValidationError(
+                    "HTML, SVG, XML, and script content are not permitted."
+                )
+            if head.startswith((b"MZ", b"\x7fELF", b"#!")):
+                raise serializers.ValidationError("Executable or script payloads are not permitted.")
+            if ext == ".pdf" and not head.lstrip().startswith(b"%PDF-"):
+                raise serializers.ValidationError("File content does not match a valid PDF header.")
+            if ext == ".png" and not head.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise serializers.ValidationError("File content does not match a valid PNG header.")
+            if ext in {".jpg", ".jpeg"} and not head.startswith(b"\xff\xd8\xff"):
+                raise serializers.ValidationError("File content does not match a valid JPEG header.")
+            if ext == ".webp" and not (head.startswith(b"RIFF") and head[8:12] == b"WEBP"):
+                raise serializers.ValidationError("File content does not match a valid WebP header.")
+    return value
+
+
+def _validate_audio_upload(value):
+    if not value:
+        return value
+    try:
+        validate_placement_audio(value)
+    except DjangoValidationError as exc:
+        raise as_drf_error(exc) from exc
+    return value
+
+
+def _is_staff_viewer(context, org) -> bool:
+    request = context.get("request")
+    if not request or not request.user or not request.user.is_authenticated:
+        return False
+    user = request.user
+    if user.is_superuser:
+        return True
+    if not org:
+        return False
+    cache_key = f"_is_staff_org_{org.pk}"
+    if cache_key in context:
+        return context[cache_key]
+    from organizations.models import OrganizationRole, active_membership
+
+    membership = active_membership(user=user, organization=org)
+    is_staff = bool(
+        membership
+        and membership.role in [
+            OrganizationRole.OWNER,
+            OrganizationRole.ADMIN,
+            OrganizationRole.TEACHER,
+        ]
+    )
+    context[cache_key] = is_staff
+    return is_staff
 
 from .models import (
     MAX_SCORE,
@@ -718,6 +822,14 @@ class AssignmentQuestionSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "created_at"]
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        org = getattr(instance.assignment, "organization", None)
+        if not _is_staff_viewer(self.context, org):
+            data.pop("correct_answer", None)
+            data.pop("model_answer", None)
+        return data
+
 
 class AssignmentQuestionAnswerSerializer(serializers.ModelSerializer):
     question_text = serializers.CharField(source="question.question_text", read_only=True)
@@ -749,12 +861,32 @@ class AssignmentQuestionAnswerSerializer(serializers.ModelSerializer):
     def _resolve_audio_url(self, obj) -> str | None:
         if not obj.audio_recording:
             return None
-        from curriculum.audio import placement_audio_access
-
-        try:
-            return placement_audio_access(obj.audio_recording.name)
-        except Exception:
-            pass
+        storage = obj.audio_recording.storage
+        if getattr(storage, "provides_signed_urls", False):
+            try:
+                return storage.signed_url(obj.audio_recording.name, expires_in=3600)
+            except Exception as exc:
+                logger.warning("Failed to generate signed audio URL for answer %s: %s", obj.pk, exc)
+        submission = getattr(obj, "submission", None)
+        assignment = getattr(submission, "assignment", None) if submission else None
+        org_id = getattr(assignment, "organization_id", None) if assignment else None
+        if org_id and submission:
+            try:
+                url = reverse(
+                    "assessment:assignment-question-audio",
+                    kwargs={
+                        "organization_pk": org_id,
+                        "sub_pk": submission.pk,
+                        "ans_pk": obj.pk,
+                    },
+                )
+            except NoReverseMatch as exc:
+                logger.warning("Failed to reverse assignment question audio URL: %s", exc)
+                return None
+            request = self.context.get("request")
+            if request is not None:
+                return request.build_absolute_uri(url)
+            return url
         return None
 
     @extend_schema_field(serializers.CharField(allow_null=True))
@@ -809,38 +941,37 @@ class AssignmentSubmissionSerializer(serializers.ModelSerializer):
     def get_audio_recording(self, obj) -> str | None:
         if not obj.audio_recording:
             return None
-        from django.urls import reverse
-
         try:
             url = reverse(
                 "assessment:submission-audio",
                 kwargs={"organization_pk": obj.assignment.organization_id, "pk": obj.pk},
             )
-            request = self.context.get("request")
-            if request is not None:
-                return request.build_absolute_uri(url)
-            return url
-        except Exception:
+        except NoReverseMatch as exc:
+            logger.warning("Failed to reverse submission audio URL: %s", exc)
             return None
+        request = self.context.get("request")
+        if request is not None:
+            return request.build_absolute_uri(url)
+        return url
 
     @extend_schema_field(serializers.CharField(allow_null=True))
     def get_attachment_file(self, obj) -> str | None:
         if not obj.attachment_file:
             return None
-        from django.urls import reverse
-
         try:
             url = reverse(
                 "assessment:submission-attachment",
                 kwargs={"organization_pk": obj.assignment.organization_id, "pk": obj.pk},
             )
-            request = self.context.get("request")
-            if request is not None:
-                return request.build_absolute_uri(url)
-            return url
-        except Exception:
+        except NoReverseMatch as exc:
+            logger.warning("Failed to reverse submission attachment URL: %s", exc)
             return None
+        request = self.context.get("request")
+        if request is not None:
+            return request.build_absolute_uri(url)
+        return url
 
+    @extend_schema_field(serializers.DictField(allow_null=True))
     def get_student(self, obj):
         if not obj.student:
             return None
@@ -851,6 +982,7 @@ class AssignmentSubmissionSerializer(serializers.ModelSerializer):
             "last_name": obj.student.last_name,
         }
 
+    @extend_schema_field(serializers.DictField(allow_null=True))
     def get_graded_by(self, obj):
         if not obj.graded_by:
             return None
@@ -867,6 +999,12 @@ class AssignmentSubmissionCreateSerializer(serializers.ModelSerializer):
         model = AssignmentSubmission
         fields = ["audio_recording", "written_response", "attachment_file"]
 
+    def validate_audio_recording(self, value):
+        return _validate_audio_upload(value)
+
+    def validate_attachment_file(self, value):
+        return _validate_safe_upload(value)
+
     def validate(self, attrs):
         audio = attrs.get("audio_recording")
         text = attrs.get("written_response")
@@ -882,6 +1020,7 @@ class AssignmentGradeSerializer(serializers.Serializer):
     score = serializers.DecimalField(
         max_digits=5,
         decimal_places=2,
+        min_value=Decimal("0.00"),
         required=False,
         allow_null=True,
     )
@@ -902,6 +1041,23 @@ class AssignmentGradeSerializer(serializers.Serializer):
         required=False,
         default=list,
     )
+
+    def validate_question_grades(self, items):
+        for item in items:
+            if "question_id" not in item:
+                raise serializers.ValidationError("Each question grade must include question_id.")
+            try:
+                int(item["question_id"])
+            except (TypeError, ValueError):
+                raise serializers.ValidationError("question_id must be a valid integer.")
+            if "marks_awarded" in item and item["marks_awarded"] is not None:
+                try:
+                    marks = Decimal(str(item["marks_awarded"]))
+                except (InvalidOperation, TypeError, ValueError):
+                    raise serializers.ValidationError("marks_awarded must be a valid decimal number.")
+                if marks < Decimal("0.00"):
+                    raise serializers.ValidationError("marks_awarded cannot be negative.")
+        return items
 
 
 class StudentAssignmentSerializer(serializers.ModelSerializer):
@@ -953,20 +1109,20 @@ class StudentAssignmentSerializer(serializers.ModelSerializer):
     def get_resource_file(self, obj) -> str | None:
         if not obj.resource_file:
             return None
-        from django.urls import reverse
-
         try:
             url = reverse(
                 "assessment:assignment-resource",
                 kwargs={"organization_pk": obj.organization_id, "pk": obj.pk},
             )
-            request = self.context.get("request")
-            if request is not None:
-                return request.build_absolute_uri(url)
-            return url
-        except Exception:
+        except NoReverseMatch as exc:
+            logger.warning("Failed to reverse assignment resource URL: %s", exc)
             return None
+        request = self.context.get("request")
+        if request is not None:
+            return request.build_absolute_uri(url)
+        return url
 
+    @extend_schema_field(serializers.DictField(allow_null=True))
     def get_created_by(self, obj):
         if not obj.created_by:
             return None
@@ -977,7 +1133,8 @@ class StudentAssignmentSerializer(serializers.ModelSerializer):
             "last_name": obj.created_by.last_name,
         }
 
-    def get_assigned_student_name(self, obj):
+    @extend_schema_field(serializers.CharField(allow_null=True))
+    def get_assigned_student_name(self, obj) -> str | None:
         if not obj.assigned_student:
             return None
         return (
@@ -985,18 +1142,21 @@ class StudentAssignmentSerializer(serializers.ModelSerializer):
             or obj.assigned_student.username
         )
 
-    def get_submissions_count(self, obj):
-        return obj.submissions.count()
+    @extend_schema_field(serializers.IntegerField())
+    def get_submissions_count(self, obj) -> int:
+        return len(obj.submissions.all())
 
-    def get_pending_submissions_count(self, obj):
-        return obj.submissions.filter(status=SubmissionStatus.SUBMITTED).count()
+    @extend_schema_field(serializers.IntegerField())
+    def get_pending_submissions_count(self, obj) -> int:
+        return sum(1 for sub in obj.submissions.all() if sub.status == SubmissionStatus.SUBMITTED)
 
+    @extend_schema_field(AssignmentSubmissionSerializer(allow_null=True))
     def get_my_submission(self, obj):
         request = self.context.get("request")
         if not request or not request.user or not request.user.is_authenticated:
             return None
         if request.user.role == Role.STUDENT:
-            sub = obj.submissions.filter(student=request.user).first()
+            sub = next((s for s in obj.submissions.all() if s.student_id == request.user.id), None)
             if sub:
                 return AssignmentSubmissionSerializer(sub, context=self.context).data
         return None
@@ -1042,12 +1202,14 @@ class StudentAssignmentCreateSerializer(AcademyScopedSerializerMixin, serializer
         elif isinstance(data, dict):
             data = dict(data)
         if isinstance(data, dict) and "questions" in data and isinstance(data["questions"], str):
-            import json
             try:
                 data["questions"] = json.loads(data["questions"])
-            except Exception:
-                pass
+            except json.JSONDecodeError as exc:
+                raise serializers.ValidationError({"questions": ["Invalid JSON format for questions."]}) from exc
         return super().to_internal_value(data)
+
+    def validate_resource_file(self, value):
+        return _validate_safe_upload(value)
 
     class Meta:
         model = StudentAssignment
@@ -1070,6 +1232,14 @@ class StudentAssignmentCreateSerializer(AcademyScopedSerializerMixin, serializer
 
     def validate(self, attrs):
         attrs = super().validate(attrs)
+        track = attrs.get("track", getattr(self.instance, "track", None))
+        level = attrs.get("level", getattr(self.instance, "level", None))
+        rubric = attrs.get("rubric", getattr(self.instance, "rubric", None))
+        if level is not None and track is not None and level.track_id != track.id:
+            raise serializers.ValidationError({"level": "The selected level does not belong to the selected track."})
+        if rubric is not None and track is not None and rubric.track_id != track.id:
+            raise serializers.ValidationError({"rubric": "The selected rubric does not belong to the selected track."})
+
         request = self.context.get("request")
         org = self.organization
         if request and request.user and org:
@@ -1078,13 +1248,15 @@ class StudentAssignmentCreateSerializer(AcademyScopedSerializerMixin, serializer
 
             user = request.user
             membership = active_membership(user=user, organization=org)
-            is_manager = (
-                (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN])
-                or user.role == Role.LEAD
+            is_manager = bool(
+                membership
+                and (
+                    membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                    or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+                )
             )
             if not is_manager:
                 assigned_student = attrs.get("assigned_student")
-                track = attrs.get("track")
                 if assigned_student:
                     if not teacher_is_attached_to_student(user, assigned_student, org):
                         raise serializers.ValidationError({
@@ -1109,50 +1281,70 @@ class StudentAssignmentCreateSerializer(AcademyScopedSerializerMixin, serializer
         user = self.context["request"].user
         from decimal import Decimal
         questions_data = validated_data.pop("questions", None)
-        assignment = StudentAssignment.objects.create(
-            organization=org,
-            created_by=user,
-            **validated_data,
-        )
-        if questions_data:
-            for idx, q_data in enumerate(questions_data, start=1):
-                AssignmentQuestion.objects.create(
-                    assignment=assignment,
-                    question_number=q_data.get("question_number", idx),
-                    question_text=q_data.get("question_text", ""),
-                    marks_allotted=Decimal(str(q_data.get("marks_allotted", "10.00"))),
-                    question_type=q_data.get("question_type", QuestionType.ORAL_RECITATION),
-                    surah_number=q_data.get("surah_number"),
-                    ayah_start=q_data.get("ayah_start"),
-                    ayah_end=q_data.get("ayah_end"),
-                    model_answer=q_data.get("model_answer", ""),
-                    options=q_data.get("options", []),
-                    correct_answer=q_data.get("correct_answer", ""),
-                )
-            assignment.recalculate_total_marks()
+        with transaction.atomic():
+            assignment = StudentAssignment.objects.create(
+                organization=org,
+                created_by=user,
+                **validated_data,
+            )
+            if questions_data:
+                for idx, q_data in enumerate(questions_data, start=1):
+                    AssignmentQuestion.objects.create(
+                        assignment=assignment,
+                        question_number=q_data.get("question_number", idx),
+                        question_text=q_data.get("question_text", ""),
+                        marks_allotted=Decimal(str(q_data.get("marks_allotted", "10.00"))),
+                        question_type=q_data.get("question_type", QuestionType.ORAL_RECITATION),
+                        surah_number=q_data.get("surah_number"),
+                        ayah_start=q_data.get("ayah_start"),
+                        ayah_end=q_data.get("ayah_end"),
+                        model_answer=q_data.get("model_answer", ""),
+                        options=q_data.get("options", []),
+                        correct_answer=q_data.get("correct_answer", ""),
+                    )
+                assignment.recalculate_total_marks()
         return assignment
 
     def update(self, instance, validated_data):
         from decimal import Decimal
         questions_data = validated_data.pop("questions", None)
-        assignment = super().update(instance, validated_data)
-        if questions_data is not None:
-            assignment.questions.all().delete()
-            for idx, q_data in enumerate(questions_data, start=1):
-                AssignmentQuestion.objects.create(
-                    assignment=assignment,
-                    question_number=q_data.get("question_number", idx),
-                    question_text=q_data.get("question_text", ""),
-                    marks_allotted=Decimal(str(q_data.get("marks_allotted", "10.00"))),
-                    question_type=q_data.get("question_type", QuestionType.ORAL_RECITATION),
-                    surah_number=q_data.get("surah_number"),
-                    ayah_start=q_data.get("ayah_start"),
-                    ayah_end=q_data.get("ayah_end"),
-                    model_answer=q_data.get("model_answer", ""),
-                    options=q_data.get("options", []),
-                    correct_answer=q_data.get("correct_answer", ""),
-                )
-            assignment.recalculate_total_marks()
+        with transaction.atomic():
+            assignment = super().update(instance, validated_data)
+            if questions_data is not None:
+                retained_ids = []
+                for idx, q_data in enumerate(questions_data, start=1):
+                    q_num = q_data.get("question_number", idx)
+                    q_id = q_data.get("id")
+                    defaults = {
+                        "question_number": q_num,
+                        "question_text": q_data.get("question_text", ""),
+                        "marks_allotted": Decimal(str(q_data.get("marks_allotted", "10.00"))),
+                        "question_type": q_data.get("question_type", QuestionType.ORAL_RECITATION),
+                        "surah_number": q_data.get("surah_number"),
+                        "ayah_start": q_data.get("ayah_start"),
+                        "ayah_end": q_data.get("ayah_end"),
+                        "model_answer": q_data.get("model_answer", ""),
+                        "options": q_data.get("options", []),
+                        "correct_answer": q_data.get("correct_answer", ""),
+                    }
+                    existing_q = None
+                    if q_id:
+                        existing_q = assignment.questions.filter(pk=q_id).first()
+                    if existing_q is None:
+                        existing_q = assignment.questions.filter(question_number=q_num).first()
+                    if existing_q is not None:
+                        for attr, val in defaults.items():
+                            setattr(existing_q, attr, val)
+                        existing_q.save()
+                        retained_ids.append(existing_q.pk)
+                    else:
+                        created_q = AssignmentQuestion.objects.create(
+                            assignment=assignment,
+                            **defaults,
+                        )
+                        retained_ids.append(created_q.pk)
+                assignment.questions.exclude(pk__in=retained_ids).delete()
+                assignment.recalculate_total_marks()
         return assignment
 
 
@@ -1222,24 +1414,10 @@ class SessionalExamQuestionSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
-        request = self.context.get("request")
-        if request and request.user:
-            user = request.user
-            is_staff = user.is_staff or user.is_superuser or getattr(user, "role", None) in [Role.LEAD, Role.SUB]
-            if not is_staff:
-                org = getattr(instance.exam, "organization", None)
-                if org:
-                    from organizations.models import OrganizationRole, active_membership
-                    membership = active_membership(user=user, organization=org)
-                    if membership and membership.role in [
-                        OrganizationRole.OWNER,
-                        OrganizationRole.ADMIN,
-                        OrganizationRole.TEACHER,
-                    ]:
-                        is_staff = True
-            if not is_staff:
-                data.pop("correct_answer", None)
-                data.pop("model_answer", None)
+        org = getattr(instance.exam, "organization", None)
+        if not _is_staff_viewer(self.context, org):
+            data.pop("correct_answer", None)
+            data.pop("model_answer", None)
         return data
 
 
@@ -1322,9 +1500,24 @@ class SessionalExamSerializer(serializers.ModelSerializer):
         ]
 
 
-class SessionalExamCreateUpdateSerializer(serializers.ModelSerializer):
+class SessionalExamCreateUpdateSerializer(AcademyScopedSerializerMixin, serializers.ModelSerializer):
     """Write serializer for Sessional Exam Setting with optional nested questions."""
 
+    scoped_querysets = {
+        "track": lambda org: Track.objects.filter(organization=org),
+        "level": lambda org: Level.objects.filter(track__organization=org),
+    }
+
+    track = serializers.PrimaryKeyRelatedField(
+        queryset=Track.objects.none(),
+        required=False,
+        allow_null=True,
+    )
+    level = serializers.PrimaryKeyRelatedField(
+        queryset=Level.objects.none(),
+        required=False,
+        allow_null=True,
+    )
     questions = SessionalExamQuestionNestedCreateSerializer(many=True, required=False)
 
     class Meta:
@@ -1347,24 +1540,42 @@ class SessionalExamCreateUpdateSerializer(serializers.ModelSerializer):
         ]
 
     def validate(self, attrs):
+        attrs = super().validate(attrs)
+        track = attrs.get("track", getattr(self.instance, "track", None))
+        level = attrs.get("level", getattr(self.instance, "level", None))
+        if level is not None and track is not None and level.track_id != track.id:
+            raise serializers.ValidationError({"level": "The selected level does not belong to the selected track."})
+
         request = self.context.get("request")
-        status_val = attrs.get("status")
-        if status_val == SessionalExamStatus.PUBLISHED:
-            is_manager = False
-            if request and request.user:
-                from organizations.models import OrganizationRole, active_membership
-                organization = self.context.get("organization") or (self.instance.organization if self.instance else None)
-                membership = None
-                if organization:
-                    membership = active_membership(user=request.user, organization=organization)
-                is_manager = bool(
-                    (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN])
-                    or getattr(request.user, "role", None) == Role.LEAD
+        organization = self.organization or (self.instance.organization if self.instance else None)
+        is_manager = False
+        if request and request.user and organization:
+            from organizations.models import OrganizationRole, active_membership
+            from .services import get_teacher_organization_tracks
+
+            membership = active_membership(user=request.user, organization=organization)
+            is_manager = bool(
+                membership
+                and (
+                    membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                    or (
+                        membership.role == OrganizationRole.TEACHER
+                        and getattr(request.user, "role", None) == Role.LEAD
+                    )
                 )
-            if not is_manager:
-                raise serializers.ValidationError({
-                    "status": "Only the academy owner or administrator can approve and publish a sessional exam for students. Set status to 'pending_approval' to submit for owner review."
-                })
+            )
+            if not is_manager and track is not None:
+                teacher_tracks = get_teacher_organization_tracks(request.user, organization)
+                if track.id not in teacher_tracks:
+                    raise serializers.ValidationError({
+                        "track": "You do not teach this subject in this academy."
+                    })
+
+        status_val = attrs.get("status")
+        if status_val == SessionalExamStatus.PUBLISHED and not is_manager:
+            raise serializers.ValidationError({
+                "status": "Only the academy owner or administrator can approve and publish a sessional exam for students. Set status to 'pending_approval' to submit for owner review."
+            })
         return attrs
 
     def create(self, validated_data):
@@ -1396,24 +1607,34 @@ class SessionalExamCreateUpdateSerializer(serializers.ModelSerializer):
     def update(self, instance, validated_data):
         questions_data = validated_data.pop("questions", None)
         request = self.context.get("request")
-        if validated_data.get("status") == SessionalExamStatus.PUBLISHED and instance.status != SessionalExamStatus.PUBLISHED:
-            if request and request.user:
-                instance.reviewed_by = request.user
-                instance.reviewed_at = dj_timezone.now()
-                instance.review_comments = "Approved and published by academy owner."
+        with transaction.atomic():
+            if validated_data.get("status") == SessionalExamStatus.PUBLISHED and instance.status != SessionalExamStatus.PUBLISHED:
+                if request and request.user:
+                    instance.reviewed_by = request.user
+                    instance.reviewed_at = dj_timezone.now()
+                    instance.review_comments = "Approved and published by academy owner."
 
-        for attr, value in validated_data.items():
-            setattr(instance, attr, value)
-        try:
-            instance.save()
-        except DjangoValidationError as exc:
-            raise serializers.ValidationError(exc.message_dict if hasattr(exc, "message_dict") else exc.messages)
+            for attr, value in validated_data.items():
+                setattr(instance, attr, value)
+            try:
+                instance.save()
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError(exc.message_dict if hasattr(exc, "message_dict") else exc.messages)
 
-        if questions_data is not None:
-            with transaction.atomic():
-                instance.questions.all().delete()
-                for q_data in questions_data:
-                    SessionalExamQuestion.objects.create(exam=instance, **q_data)
+            if questions_data is not None:
+                retained_ids = []
+                for idx, q_data in enumerate(questions_data, start=1):
+                    q_num = q_data.get("question_number", idx)
+                    existing_q = instance.questions.filter(question_number=q_num).first()
+                    if existing_q is not None:
+                        for attr, val in q_data.items():
+                            setattr(existing_q, attr, val)
+                        existing_q.save()
+                        retained_ids.append(existing_q.pk)
+                    else:
+                        created_q = SessionalExamQuestion.objects.create(exam=instance, **q_data)
+                        retained_ids.append(created_q.pk)
+                instance.questions.exclude(pk__in=retained_ids).delete()
                 instance.recalculate_total_marks()
 
         return instance
@@ -1463,6 +1684,16 @@ class ExamQuestionAnswerSerializer(serializers.ModelSerializer):
             "teacher_comment",
         ]
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        submission = getattr(instance, "submission", None)
+        if submission and submission.status != SubmissionStatus.GRADED:
+            exam = getattr(submission, "exam", None)
+            org = getattr(exam, "organization", None) if exam else None
+            if not _is_staff_viewer(self.context, org):
+                data.pop("correct_answer", None)
+        return data
+
     def _resolve_audio_url(self, obj) -> str | None:
         if not obj.audio_recording:
             return None
@@ -1470,17 +1701,15 @@ class ExamQuestionAnswerSerializer(serializers.ModelSerializer):
         if getattr(storage, "provides_signed_urls", False):
             try:
                 return storage.signed_url(obj.audio_recording.name, expires_in=3600)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Failed to generate signed URL for exam answer %s: %s", obj.pk, exc)
 
-        try:
-            from django.urls import reverse
+        submission = getattr(obj, "submission", None)
+        exam = getattr(submission, "exam", None) if submission else None
+        org_id = getattr(exam, "organization_id", None) if exam else None
 
-            submission = getattr(obj, "submission", None)
-            exam = getattr(submission, "exam", None) if submission else None
-            org_id = getattr(exam, "organization_id", None) if exam else None
-
-            if org_id and exam and submission:
+        if org_id and exam and submission:
+            try:
                 url = reverse(
                     "assessment:sessional-exam-answer-audio",
                     kwargs={
@@ -1490,12 +1719,13 @@ class ExamQuestionAnswerSerializer(serializers.ModelSerializer):
                         "answer_pk": obj.pk,
                     },
                 )
-                request = self.context.get("request")
-                if request is not None:
-                    return request.build_absolute_uri(url)
-                return url
-        except Exception:
-            pass
+            except NoReverseMatch as exc:
+                logger.warning("Failed to reverse sessional exam answer audio URL: %s", exc)
+                return None
+            request = self.context.get("request")
+            if request is not None:
+                return request.build_absolute_uri(url)
+            return url
 
         return None
 
@@ -1551,6 +1781,9 @@ class SingleQuestionAnswerSubmitSerializer(serializers.Serializer):
     written_response = serializers.CharField(required=False, allow_blank=True, default="")
     selected_option = serializers.CharField(required=False, allow_blank=True, default="")
     audio_recording = serializers.FileField(required=False, allow_null=True, default=None)
+
+    def validate_audio_recording(self, value):
+        return _validate_audio_upload(value)
 
 
 class SessionalExamSubmitAnswersSerializer(serializers.Serializer):

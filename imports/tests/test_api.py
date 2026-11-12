@@ -104,3 +104,48 @@ class ImportAPITests(APITestCase):
         errors = response.data["error_report"]
         self.assertEqual(len(errors), 1)
         self.assertEqual(errors[0]["code"], "duplicate_row")
+
+    def test_csv_formula_injection_is_rejected(self):
+        csv_data = self._create_csv([
+            {
+                "email": "safe@example.com",
+                "first_name": "=CMD|'/C calc'!A0",
+                "last_name": "User",
+                "timezone": "UTC",
+            },
+            {
+                "email": "plus@example.com",
+                "first_name": "+1+1",
+                "last_name": "@SUM(A1)",
+                "timezone": "UTC",
+            },
+        ])
+        file_obj = io.BytesIO(csv_data.encode("utf-8"))
+        file_obj.name = "formula.csv"
+
+        validate_url = reverse("imports:validate", kwargs={"organization_pk": self.org.pk})
+        response = self.client.post(
+            validate_url,
+            {"file": file_obj, "kind": ImportKind.TEACHERS},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(response.data["valid_row_count"], 0)
+        self.assertEqual(response.data["invalid_row_count"], 2)
+        for err in response.data["error_report"]:
+            self.assertEqual(err["code"], "unsafe_formula")
+
+    def test_invalid_column_mapping_type_rejected(self):
+        csv_data = self._create_csv([
+            {"email": "valid@example.com", "first_name": "A", "last_name": "B", "timezone": "UTC"}
+        ])
+        file_obj = io.BytesIO(csv_data.encode("utf-8"))
+        file_obj.name = "ok.csv"
+
+        validate_url = reverse("imports:validate", kwargs={"organization_pk": self.org.pk})
+        response = self.client.post(
+            validate_url,
+            {"file": file_obj, "kind": ImportKind.TEACHERS, "column_mapping": '["bad"]'},
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)

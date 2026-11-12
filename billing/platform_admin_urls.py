@@ -11,6 +11,7 @@ from .platform_admin_views import (
     PlatformAdminDispatchesView,
     PlatformAdminAnnouncementsView,
     PlatformAdminVideoProviderView,
+    PlatformContactInquiryView,
 )
 
 urlpatterns = [
@@ -23,4 +24,5 @@ urlpatterns = [
     path("send-onboarding-email/", PlatformAdminSendOnboardingEmailView.as_view(), name="platform_admin_send_onboarding_email"),
     path("onboarding-dispatches/", PlatformAdminDispatchesView.as_view(), name="platform_admin_onboarding_dispatches"),
     path("announcements/", PlatformAdminAnnouncementsView.as_view(), name="platform_admin_announcements"),
+    path("contact/", PlatformContactInquiryView.as_view(), name="platform_contact_inquiry"),
 ]

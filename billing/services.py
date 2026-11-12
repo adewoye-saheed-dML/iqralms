@@ -1,11 +1,11 @@
 """Services for platform subscription management and webhook processing (Phase 9a)."""
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, Optional, Tuple
 
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
@@ -21,6 +21,175 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_tx_metadata(raw_meta: Any) -> Dict[str, Any]:
+    if isinstance(raw_meta, dict):
+        return raw_meta
+    if isinstance(raw_meta, str):
+        import json
+
+        try:
+            parsed = json.loads(raw_meta)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def verify_and_activate_subscription_charge(
+    subscription: PlatformSubscription,
+    tx_data: Dict[str, Any],
+    *,
+    require_status: bool = True,
+) -> Tuple[bool, str]:
+    """Validate Paystack transaction payload against a subscription and activate if valid.
+
+    Must be called inside transaction.atomic() with ``subscription`` locked via select_for_update().
+    """
+    tx_status = tx_data.get("status")
+    if require_status:
+        if str(tx_status or "").lower() != "success":
+            return False, "status_mismatch"
+    elif tx_status is not None and str(tx_status).lower() != "success":
+        return False, "status_mismatch"
+
+    meta = _parse_tx_metadata(tx_data.get("metadata"))
+    meta_org_id = meta.get("organization_id")
+    if meta_org_id is not None and str(meta_org_id) != str(subscription.organization_id):
+        logger.error(
+            "Subscription charge org mismatch for subscription %s: expected org %s, got %s",
+            subscription.pk,
+            subscription.organization_id,
+            meta_org_id,
+        )
+        return False, "organization_mismatch"
+
+    from .geo import get_client_country
+
+    target_tier = subscription.pending_tier or subscription.tier
+    tier_info = SUBSCRIPTION_TIERS.get(target_tier, {})
+
+    usd_plan_code = get_tier_plan_code(target_tier, currency="USD")
+    ngn_plan_code = get_tier_plan_code(target_tier, currency="NGN")
+    if subscription.paystack_plan_code and subscription.paystack_plan_code == usd_plan_code:
+        sub_currency = "USD"
+    elif subscription.paystack_plan_code and subscription.paystack_plan_code == ngn_plan_code:
+        sub_currency = "NGN"
+    else:
+        sub_currency = "NGN" if get_client_country(None, subscription.organization) == "NG" else "USD"
+
+    paid_currency = str(tx_data.get("currency") or "").upper()
+    if paid_currency != sub_currency:
+        logger.error(
+            "Subscription charge currency mismatch for subscription %s: expected %s, got %s",
+            subscription.pk,
+            sub_currency,
+            paid_currency or "<missing>",
+        )
+        return False, "currency_mismatch"
+
+    tier_price = tier_info.get("price_ngn") if sub_currency == "NGN" else tier_info.get("price_usd")
+    expected_subunit = int(tier_price) * 100 if tier_price is not None else None
+    if expected_subunit is not None and expected_subunit > 0:
+        raw_amount = tx_data.get("amount")
+        if raw_amount is None:
+            logger.error(
+                "Subscription charge missing amount for subscription %s (expected %s %s).",
+                subscription.pk,
+                expected_subunit,
+                sub_currency,
+            )
+            return False, "amount_mismatch"
+        try:
+            paid_subunit = int(raw_amount)
+        except (TypeError, ValueError):
+            logger.error(
+                "Subscription charge invalid amount %r for subscription %s.",
+                raw_amount,
+                subscription.pk,
+            )
+            return False, "invalid_amount"
+        if paid_subunit < int(expected_subunit):
+            logger.error(
+                "Subscription charge amount mismatch for subscription %s: expected %s, got %s",
+                subscription.pk,
+                expected_subunit,
+                paid_subunit,
+            )
+            return False, "amount_mismatch"
+
+    if subscription.status != SubscriptionStatus.ACTIVE:
+        subscription.status = SubscriptionStatus.ACTIVE
+        if subscription.pending_tier:
+            subscription.tier = subscription.pending_tier
+            subscription.pending_tier = None
+        customer_code = (
+            tx_data.get("customer", {}).get("customer_code", "")
+            if isinstance(tx_data.get("customer"), dict)
+            else ""
+        )
+        if customer_code:
+            subscription.paystack_customer_code = customer_code
+        plan_obj = tx_data.get("plan_object") if isinstance(tx_data.get("plan_object"), dict) else {}
+        sub_code = (
+            tx_data.get("subscription_code")
+            or plan_obj.get("subscription_code")
+        )
+        if sub_code:
+            subscription.paystack_subscription_code = sub_code
+        if not subscription.current_period_end:
+            subscription.current_period_end = timezone.now() + timedelta(days=30)
+        subscription.save()
+
+        org = subscription.organization
+        if not org.is_active:
+            org.is_active = True
+            org.save(update_fields=["is_active", "updated_at"])
+
+    return True, "activated"
+
+
+@transaction.atomic
+def process_platform_subscription_charge_webhook(payload: Dict[str, Any]) -> Tuple[bool, str]:
+    """Process a Paystack charge.* webhook tagged with metadata.type == 'platform_subscription'."""
+    from payments.services import build_webhook_event_id
+
+    event_type = payload.get("event")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return False, "invalid_payload"
+
+    event_id = build_webhook_event_id(event_type, payload, data)
+    if BillingWebhookEvent.objects.filter(event_id=event_id).exists():
+        logger.info("Billing webhook event %s already processed; ignoring.", event_id)
+        return True, "already_processed"
+
+    if event_type == "charge.success":
+        sub = _find_subscription_for_event(data)
+        if sub:
+            sub = PlatformSubscription.objects.select_for_update().filter(pk=sub.pk).first()
+        if sub:
+            ok, reason = verify_and_activate_subscription_charge(sub, data, require_status=False)
+            if not ok:
+                return False, reason
+            logger.info(
+                "Platform subscription %s activated via charge.success (ref=%s).",
+                sub.pk,
+                data.get("reference"),
+            )
+
+    try:
+        with transaction.atomic():
+            BillingWebhookEvent.objects.create(
+                event_id=event_id,
+                event_type=event_type or "unknown",
+                payload=payload,
+            )
+    except IntegrityError:
+        logger.info("Billing webhook event %s already recorded concurrently.", event_id)
+        return True, "already_processed"
+    return True, "processed"
 
 
 def get_student_cap(organization) -> Optional[int]:
@@ -243,18 +412,10 @@ def _find_subscription_for_event(data: Dict[str, Any]) -> Optional[PlatformSubsc
         if sub:
             return sub
 
-    customer_email = data.get("customer", {}).get("email")
-    if customer_email:
-        sub = PlatformSubscription.objects.filter(
-            organization__memberships__user__email=customer_email,
-            organization__memberships__role=OrganizationRole.OWNER,
-        ).first()
-        if sub:
-            return sub
-
     return None
 
 
+@transaction.atomic
 @transaction.atomic
 def process_billing_webhook(payload: Dict[str, Any]) -> Tuple[bool, str]:
     """Process a Paystack platform subscription webhook event.
@@ -262,16 +423,23 @@ def process_billing_webhook(payload: Dict[str, Any]) -> Tuple[bool, str]:
     Ensures at-most-once processing using BillingWebhookEvent.
     Returns (success, message).
     """
-    event_type = payload.get("event")
-    data = payload.get("data", {})
+    from payments.services import build_webhook_event_id
 
-    # Extract or synthesize a deterministic event id
-    event_id = str(payload.get("id") or data.get("id") or f"{event_type}_{data.get('reference') or data.get('subscription_code')}")
+    event_type = payload.get("event")
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        logger.warning("Billing webhook payload missing valid data object.")
+        return False, "invalid_payload"
+
+    event_id = build_webhook_event_id(event_type, payload, data)
+
     if BillingWebhookEvent.objects.filter(event_id=event_id).exists():
         logger.info("Billing webhook event %s already processed; ignoring.", event_id)
         return True, "already_processed"
 
     subscription = _find_subscription_for_event(data)
+    if subscription:
+        subscription = PlatformSubscription.objects.select_for_update().filter(pk=subscription.pk).first()
 
     if event_type == "subscription.create":
         subscription_code = data.get("subscription_code", "")
@@ -333,9 +501,14 @@ def process_billing_webhook(payload: Dict[str, Any]) -> Tuple[bool, str]:
             org.save(update_fields=["is_active", "updated_at"])
             logger.warning("Subscription %s disabled; Organization %s deactivated.", subscription.pk, org.slug)
 
-    BillingWebhookEvent.objects.create(
-        event_id=event_id,
-        event_type=event_type,
-        payload=payload,
-    )
+    try:
+        with transaction.atomic():
+            BillingWebhookEvent.objects.create(
+                event_id=event_id,
+                event_type=event_type or "unknown",
+                payload=payload,
+            )
+    except IntegrityError:
+        logger.info("Billing webhook event %s already recorded concurrently.", event_id)
+        return True, "already_processed"
     return True, "processed"

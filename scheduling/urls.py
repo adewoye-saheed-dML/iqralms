@@ -13,10 +13,10 @@ from .views import (
     BookingCompleteView,
     BookingCreateView,
     BookingMeetingView,
-    CohortCreateView,
     CohortDetailView,
     CohortListCreateView,
     CohortStudentManageView,
+    CohortStudentRemoveView,
     CohortSelfEnrollView,
     MyBookingListView,
     MyWaitlistListView,
@@ -135,7 +135,7 @@ urlpatterns = [
     ),
     path(
         f"{ACADEMY}cohorts/<int:pk>/students/<int:student_id>/",
-        CohortStudentManageView.as_view(),
+        CohortStudentRemoveView.as_view(),
         name="cohort-student-remove",
     ),
     path(

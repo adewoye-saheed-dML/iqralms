@@ -21,7 +21,7 @@ from organizations.models import (
 )
 from pricing.models import PricingAgreement
 from .models import FamilyPayment
-from .paystack import PaystackAPIError, verify_paystack_signature
+from .paystack import PaystackAPIError, PaystackClient, verify_paystack_signature
 from .serializers import (
     FamilyPaymentSerializer,
     PaymentInitializeResponseSerializer,
@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 
 def _paystack_error_response(exc: PaystackAPIError) -> Response:
     """Convert a PaystackAPIError into a clean JSON error response."""
-    if exc.status_code in (429, 502):
+    if exc.status_code in (429, 502, 503):
         code = exc.status_code
     elif exc.status_code < 500:
         code = 400
@@ -82,14 +82,14 @@ class SubaccountResolveView(APIView):
             ).first()
         is_authorized = (
             getattr(request.user, "is_superuser", False)
-            or getattr(request.user, "is_staff", False)
+            or getattr(request.user, "is_platform_admin", False)
             or (
                 membership
-                and membership.role in {OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.TEACHER}
+                and membership.role in {OrganizationRole.OWNER, OrganizationRole.ADMIN}
             )
         )
         if not is_authorized:
-            raise PermissionDenied("Only active academy owners, administrators, or teachers can resolve bank details.")
+            raise PermissionDenied("Only active academy owners or administrators can resolve bank details.")
 
         try:
             result = resolve_academy_subaccount(
@@ -114,42 +114,15 @@ class BankListView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get(self, request, *args, **kwargs):
-        country = request.query_params.get("country", "nigeria").lower()
+        country = (request.query_params.get("country") or "nigeria").strip().lower()
+        if not country or len(country) > 40 or not all(ch.isalpha() or ch.isspace() for ch in country):
+            raise ValidationError({"country": "Invalid country parameter."})
         client = PaystackClient()
-        banks = []
         try:
             res = client._request("GET", "bank", params={"country": country, "perPage": 100})
-            banks = res.get("data", [])
-        except Exception:
-            banks = []
-
-        if not banks:
-            banks = [
-                {"name": "Access Bank", "code": "044"},
-                {"name": "Guaranty Trust Bank (GTBank)", "code": "058"},
-                {"name": "Zenith Bank", "code": "057"},
-                {"name": "First Bank of Nigeria", "code": "011"},
-                {"name": "United Bank for Africa (UBA)", "code": "033"},
-                {"name": "Kuda Microfinance Bank", "code": "50211"},
-                {"name": "OPay (PayCom)", "code": "999992"},
-                {"name": "PalmPay", "code": "999991"},
-                {"name": "Moniepoint Microfinance Bank", "code": "090405"},
-                {"name": "Stanbic IBTC Bank", "code": "221"},
-                {"name": "Sterling Bank", "code": "232"},
-                {"name": "Fidelity Bank", "code": "070"},
-                {"name": "First City Monument Bank (FCMB)", "code": "214"},
-                {"name": "Union Bank of Nigeria", "code": "032"},
-                {"name": "Wema Bank (ALAT)", "code": "035"},
-                {"name": "Polaris Bank", "code": "076"},
-                {"name": "Jaiz Bank", "code": "301"},
-                {"name": "Taj Bank", "code": "302"},
-                {"name": "Lotus Bank", "code": "303"},
-                {"name": "VFD Microfinance Bank", "code": "090110"},
-                {"name": "Keystone Bank", "code": "082"},
-                {"name": "Ecobank Nigeria", "code": "050"},
-                {"name": "Heritage Bank", "code": "030"},
-                {"name": "Providus Bank", "code": "101"},
-            ]
+        except PaystackAPIError as exc:
+            return _paystack_error_response(exc)
+        banks = res.get("data", [])
         return Response(banks, status=status.HTTP_200_OK)
 
 
@@ -179,7 +152,7 @@ class SubaccountConfirmView(APIView):
             ).first()
         is_owner_or_admin = (
             getattr(request.user, "is_superuser", False)
-            or getattr(request.user, "is_staff", False)
+            or getattr(request.user, "is_platform_admin", False)
             or (membership and membership.role in {OrganizationRole.OWNER, OrganizationRole.ADMIN})
         )
         if not is_owner_or_admin:
@@ -229,7 +202,7 @@ class SubaccountStatusView(APIView):
             ).first()
         is_owner_or_admin = (
             getattr(request.user, "is_superuser", False)
-            or getattr(request.user, "is_staff", False)
+            or getattr(request.user, "is_platform_admin", False)
             or (membership and membership.role in {OrganizationRole.OWNER, OrganizationRole.ADMIN})
         )
         if not is_owner_or_admin:
@@ -393,8 +366,13 @@ class PaymentVerifyView(APIView):
             can_view = True
         elif user == payment.initiated_by:
             can_view = True
-        elif user.role == Role.PARENT and ParentLink.objects.filter(parent=user, student=payment.student).exists():
-            can_view = True
+        elif user.role == Role.PARENT:
+            from accounts.tenancy import children_in_organization
+
+            if children_in_organization(parent=user, organization=payment.organization).filter(
+                pk=payment.student_id
+            ).exists():
+                can_view = True
         else:
             membership = active_membership(user=user, organization=payment.organization)
             if membership and (
@@ -457,8 +435,13 @@ class UnifiedPaystackWebhookView(APIView):
         except (ValueError, UnicodeDecodeError):
             return Response({"error": "Invalid JSON payload."}, status=status.HTTP_400_BAD_REQUEST)
 
+        if not isinstance(payload, dict):
+            return Response({"error": "Invalid webhook payload object."}, status=status.HTTP_400_BAD_REQUEST)
+
         event = payload.get("event")
         data = payload.get("data", {})
+        if not isinstance(data, dict):
+            return Response({"error": "Invalid webhook data object."}, status=status.HTTP_400_BAD_REQUEST)
 
         if event in TUITION_EVENTS:
             # Check if this charge event is actually a platform subscription first payment
@@ -466,49 +449,18 @@ class UnifiedPaystackWebhookView(APIView):
             if isinstance(raw_meta, str):
                 try:
                     metadata = json.loads(raw_meta)
-                except Exception:
+                except ValueError:
                     metadata = {}
             elif isinstance(raw_meta, dict):
                 metadata = raw_meta
             else:
                 metadata = {}
 
-            if metadata.get("type") == "platform_subscription":
-                from datetime import timedelta
-                from django.utils import timezone as dj_tz
-                from billing.models import BillingWebhookEvent, PlatformSubscription, SubscriptionStatus
-                from billing.services import _find_subscription_for_event
+            if isinstance(metadata, dict) and metadata.get("type") == "platform_subscription":
+                from billing.services import process_platform_subscription_charge_webhook
 
-                event_id = str(payload.get("id") or data.get("id") or f"{event}_{data.get('reference') or data.get('subscription_code')}")
-                if BillingWebhookEvent.objects.filter(event_id=event_id).exists():
-                    logger.info("Billing webhook event %s already processed; ignoring.", event_id)
-                    return Response({"status": "success", "message": "already_processed"}, status=status.HTTP_200_OK)
-
-                # Activate the subscription on charge.success for the initial plan payment
-                if event == "charge.success":
-                    sub = _find_subscription_for_event(data)
-                    if sub and sub.status != SubscriptionStatus.ACTIVE:
-                        sub.status = SubscriptionStatus.ACTIVE
-                        customer_code = data.get("customer", {}).get("customer_code", "")
-                        if customer_code:
-                            sub.paystack_customer_code = customer_code
-                        if not sub.current_period_end:
-                            sub.current_period_end = dj_tz.now() + timedelta(days=30)
-                        sub.save()
-                        logger.info(
-                            "Platform subscription %s activated via charge.success (ref=%s).",
-                            sub.pk, data.get("reference"),
-                        )
-                        if not sub.organization.is_active:
-                            sub.organization.is_active = True
-                            sub.organization.save(update_fields=["is_active", "updated_at"])
-
-                BillingWebhookEvent.objects.create(
-                    event_id=event_id,
-                    event_type=event,
-                    payload=payload,
-                )
-                return Response({"status": "success", "message": "processed"}, status=status.HTTP_200_OK)
+                success, msg = process_platform_subscription_charge_webhook(payload)
+                return Response({"status": "success", "message": msg}, status=status.HTTP_200_OK)
             success, msg = process_tuition_webhook(payload)
             return Response({"status": "success", "message": msg}, status=status.HTTP_200_OK)
 
@@ -591,8 +543,15 @@ class ParentChildPaymentListView(APIView):
                 raise PermissionDenied("You are not linked to that student.")
             student_ids = [sid]
 
-        payments = FamilyPayment.objects.filter(student_id__in=student_ids).select_related(
-            "student", "organization", "initiated_by", "pricing_agreement"
+        payments = (
+            FamilyPayment.objects.filter(student_id__in=student_ids)
+            .exclude(
+                organization__memberships__user=user,
+                organization__memberships__status=MembershipStatus.SUSPENDED,
+            )
+            .select_related(
+                "student", "organization", "initiated_by", "pricing_agreement"
+            )
         )
         return Response(FamilyPaymentSerializer(payments, many=True).data)
 
@@ -630,12 +589,12 @@ class OrganizationPaymentListView(APIView):
             membership = OrganizationMembership.objects.filter(
                 user=user, organization=organization, status=MembershipStatus.ACTIVE
             ).first()
-        if not membership and not (user.is_superuser or user.is_staff):
+        if not membership and not (user.is_superuser or getattr(user, "is_platform_admin", False)):
             raise PermissionDenied("You do not belong to this organization.")
 
         is_allowed = (
             getattr(user, "is_superuser", False)
-            or getattr(user, "is_staff", False)
+            or getattr(user, "is_platform_admin", False)
             or (membership and membership.role in {OrganizationRole.OWNER, OrganizationRole.ADMIN})
             or (membership and membership.role == OrganizationRole.TEACHER and getattr(user, "role", None) == Role.LEAD)
         )

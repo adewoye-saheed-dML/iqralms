@@ -52,12 +52,13 @@ def levels_in(organization):
 
 def teachers_in(organization):
     """Active teachers and lead teachers in ``organization``."""
+    from accounts.models import TEACHER_ROLES
     from organizations.models import MembershipStatus
 
     return User.objects.filter(
         organization_memberships__organization=organization,
         organization_memberships__status=MembershipStatus.ACTIVE,
-        role__in=[Role.SUB, Role.LEAD],
+        role__in=TEACHER_ROLES,
     ).distinct()
 
 
@@ -482,13 +483,12 @@ class CohortDetailSerializer(CohortSerializer):
             for b in obj.seat_bookings.all()
         }
         roster = []
-        org_slug = obj.organization.slug if obj.organization else "academy"
         for student in obj.students.all():
             booking = bookings.get(student.id)
             meeting_url = (
-                booking.video_meeting_url
-                if booking and getattr(booking, "video_meeting_url", None)
-                else f"https://meet.jit.si/iqralms-cohort-{org_slug}-{obj.id}"
+                booking.video_join_url
+                if booking and getattr(booking, "video_join_url", None)
+                else None
             )
             roster.append({
                 "id": student.id,

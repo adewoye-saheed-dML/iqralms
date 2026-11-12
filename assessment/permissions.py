@@ -17,8 +17,7 @@ the others.
 from rest_framework.permissions import BasePermission
 
 from accounts.models import Role
-
-
+from organizations.models import OrganizationRole
 from organizations.permissions import is_owner_admin_or_lead_teacher, is_teacher
 
 
@@ -57,6 +56,12 @@ class IsTeacher(BasePermission):
         user = request.user
         if not (user and user.is_authenticated):
             return False
+        membership = getattr(view, "caller_membership", None)
+        if membership is not None and membership.role in {
+            OrganizationRole.STUDENT,
+            OrganizationRole.PARENT,
+        }:
+            return False
         return is_teacher(view, user) or user.is_teacher
 
 
@@ -67,7 +72,20 @@ class IsStudent(BasePermission):
 
     def has_permission(self, request, view):
         user = request.user
-        return bool(user and user.is_authenticated and user.role == Role.STUDENT)
+        if not (user and user.is_authenticated):
+            return False
+        membership = getattr(view, "caller_membership", None)
+        if membership is not None:
+            if membership.role == OrganizationRole.STUDENT:
+                return True
+            if membership.role in {
+                OrganizationRole.OWNER,
+                OrganizationRole.ADMIN,
+                OrganizationRole.TEACHER,
+                OrganizationRole.PARENT,
+            }:
+                return False
+        return user.role == Role.STUDENT
 
 
 class IsParent(BasePermission):
@@ -83,4 +101,17 @@ class IsParent(BasePermission):
 
     def has_permission(self, request, view):
         user = request.user
-        return bool(user and user.is_authenticated and user.role == Role.PARENT)
+        if not (user and user.is_authenticated):
+            return False
+        membership = getattr(view, "caller_membership", None)
+        if membership is not None:
+            if membership.role == OrganizationRole.PARENT:
+                return True
+            if membership.role in {
+                OrganizationRole.OWNER,
+                OrganizationRole.ADMIN,
+                OrganizationRole.TEACHER,
+                OrganizationRole.STUDENT,
+            }:
+                return False
+        return user.role == Role.PARENT

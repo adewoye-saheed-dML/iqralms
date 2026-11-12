@@ -163,3 +163,40 @@ class ImportServicesTests(TestCase):
             25,
         )
 
+    def test_case_insensitive_existing_user_reuse_on_commit(self):
+        existing = UserFactory(email="MixedCase@Example.com", role=Role.STUDENT)
+        job = ImportJob.objects.create(
+            organization=self.org,
+            created_by=self.owner,
+            kind=ImportKind.STUDENTS,
+            file_name="case.csv",
+            file_size=50,
+            file_type="text/csv",
+            column_mapping={
+                "email": "email",
+                "first_name": "first_name",
+                "last_name": "last_name",
+                "timezone": "timezone",
+            },
+        )
+        rows = [
+            {
+                "email": "mixedcase@example.com",
+                "first_name": "Mixed",
+                "last_name": "Case",
+                "timezone": "UTC",
+            }
+        ]
+        validator = ImportValidator(job, rows)
+        validator.validate()
+        self.assertEqual(job.valid_row_count, 1)
+
+        commit_import(job)
+        self.assertEqual(job.updated_count, 1)
+        self.assertEqual(job.created_count, 0)
+        self.assertTrue(
+            OrganizationMembership.objects.filter(
+                organization=self.org, user=existing, role=OrganizationRole.STUDENT
+            ).exists()
+        )
+

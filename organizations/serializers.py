@@ -27,15 +27,22 @@ permission classes' answer, and the tenant a membership lands in comes from the
 view's URL rather than from any field below.
 """
 
+import logging
+
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from rest_framework import serializers
 
 from accounts.models import User
+from accounts.validators import validate_safe_image_url
+
+logger = logging.getLogger(__name__)
 
 from .models import (
+    InvitationStatus,
     MembershipStatus,
     Organization,
+    OrganizationInvitation,
     OrganizationMembership,
     OrganizationRole,
 )
@@ -87,6 +94,9 @@ class OrganizationSerializer(serializers.ModelSerializer):
             "slug",
             "timezone",
             "currency",
+            "logo_url",
+            "primary_color",
+            "accent_color",
             "video_provider",
             "paystack_subaccount_code",
             "paystack_subaccount_usd_code",
@@ -103,6 +113,37 @@ class OrganizationSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
 
+    def validate_logo_url(self, value: str) -> str:
+        try:
+            return validate_safe_image_url(
+                value,
+                max_length=5_000_000,
+                svg_error="SVG data URIs are not permitted for organization logos.",
+                invalid_error="Logo URL must use http://, https://, relative path, or raster base64 data:image/.",
+            )
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages[0]) from exc
+
+    def validate_primary_color(self, value: str) -> str:
+        if not value:
+            return "#044b36"
+        trimmed = value.strip()
+        import re
+        if not re.match(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$", trimmed):
+            raise serializers.ValidationError("Primary color must be a valid hex color (e.g. #044b36).")
+        return trimmed
+
+    def validate_accent_color(self, value: str) -> str:
+        if not value:
+            return ""
+        trimmed = value.strip()
+        if not trimmed:
+            return ""
+        import re
+        if not re.match(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$", trimmed):
+            raise serializers.ValidationError("Accent color must be a valid hex color.")
+        return trimmed
+
     def create(self, validated_data):
         creator = self.context["request"].user
         try:
@@ -112,9 +153,15 @@ class OrganizationSerializer(serializers.ModelSerializer):
             # explicit, and the same lesson learnings.md records from the Phase 7
             # rubric write and the Phase 8 payroll run.
             with transaction.atomic():
-                if "currency" not in validated_data or not validated_data["currency"]:
+                explicit_currency = (
+                    isinstance(getattr(self, "initial_data", None), dict)
+                    and bool(self.initial_data.get("currency"))
+                )
+                if not explicit_currency:
                     tz = validated_data.get("timezone", "")
-                    if tz.lower() in ("africa/lagos", "lagos") or (creator and getattr(creator, "timezone", "").lower() in ("africa/lagos", "lagos")):
+                    if tz.lower() in ("africa/lagos", "lagos") or (
+                        creator and getattr(creator, "timezone", "").lower() in ("africa/lagos", "lagos")
+                    ):
                         validated_data["currency"] = "NGN"
                 organization = Organization.objects.create(**validated_data)
                 OrganizationMembership.objects.create(
@@ -124,12 +171,28 @@ class OrganizationSerializer(serializers.ModelSerializer):
                     status=MembershipStatus.ACTIVE,
                 )
                 try:
-                    from curriculum.services import ensure_default_quran_mushaf
-                    ensure_default_quran_mushaf(organization)
+                    with transaction.atomic():
+                        from curriculum.services import ensure_default_quran_mushaf
+
+                        ensure_default_quran_mushaf(organization)
                 except Exception:
-                    pass
-            # Nothing above touches creator.role. That is the point of Phase 1:
-            # organization authority and account role are separate concepts.
+                    logger.warning(
+                        "Failed to seed default Quran Mushaf for organization %s",
+                        organization.pk,
+                        exc_info=True,
+                    )
+                if creator:
+                    from audit_logs.models import AuditAction
+                    from audit_logs.services import record_event
+
+                    record_event(
+                        organization=organization,
+                        actor=creator,
+                        action=AuditAction.ORGANIZATION_CREATED,
+                        target=organization,
+                        metadata={"slug": organization.slug},
+                    )
+            # Organization authority and account role remain separate concepts.
         except DjangoValidationError as exc:
             raise as_drf_error(exc) from exc
         return organization
@@ -333,8 +396,17 @@ class StudentEnrollmentCreateSerializer(serializers.Serializer):
             StudentEnrollment.objects.filter(organization=organization, user=user).exists()
             or OrganizationMembership.objects.filter(organization=organization, user=user).exists()
         )
-        if not has_existing_participation and not can_add_student(organization):
-            raise serializers.ValidationError(get_student_cap_error_message(organization))
+        if not has_existing_participation:
+            belongs_to_other_tenant = (
+                OrganizationMembership.objects.filter(user=user).exclude(organization=organization).exists()
+                or StudentEnrollment.objects.filter(user=user).exclude(organization=organization).exists()
+            )
+            if belongs_to_other_tenant:
+                raise serializers.ValidationError(
+                    {"user": ["That student belongs to another organization and has not been added to this academy."]}
+                )
+            if not can_add_student(organization):
+                raise serializers.ValidationError(get_student_cap_error_message(organization))
 
         # Check track duplication for student
         if track:
@@ -356,7 +428,8 @@ class StudentEnrollmentCreateSerializer(serializers.Serializer):
         return attrs
 
     def create(self, validated_data):
-        from .models import EnrollmentStatus, MembershipStatus, OrganizationMembership, OrganizationRole, StudentEnrollment
+        from .models import EnrollmentStatus, MembershipStatus, Organization, OrganizationMembership, OrganizationRole, StudentEnrollment
+        from billing.services import can_add_student, get_student_cap_error_message
 
         organization = self.context["organization"]
         user = validated_data["user"]
@@ -364,43 +437,56 @@ class StudentEnrollmentCreateSerializer(serializers.Serializer):
         level = validated_data.get("level")
         teacher = validated_data.get("teacher")
 
-        # If the student currently has an unallocated enrollment and is now selecting a track, update that enrollment
-        unallocated = StudentEnrollment.objects.filter(
-            organization=organization,
-            user=user,
-            track__isnull=True,
-        ).first()
+        with transaction.atomic():
+            Organization.objects.select_for_update().filter(pk=organization.pk).first()
+            has_existing_participation = (
+                StudentEnrollment.objects.filter(organization=organization, user=user).exists()
+                or OrganizationMembership.objects.filter(organization=organization, user=user).exists()
+            )
+            if not has_existing_participation and not can_add_student(organization):
+                raise serializers.ValidationError(get_student_cap_error_message(organization))
 
-        if unallocated and track:
-            unallocated.track = track
-            unallocated.level = level
-            unallocated.teacher = teacher
-            unallocated.status = EnrollmentStatus.ACTIVE
-            try:
-                unallocated.save()
-            except DjangoValidationError as exc:
-                raise as_drf_error(exc) from exc
-            enrollment = unallocated
-        else:
-            enrollment = StudentEnrollment(
+            # If the student currently has an unallocated enrollment and is now selecting a track, update that enrollment
+            unallocated = (
+                StudentEnrollment.objects.select_for_update()
+                .filter(
+                    organization=organization,
+                    user=user,
+                    track__isnull=True,
+                )
+                .first()
+            )
+
+            if unallocated and track:
+                unallocated.track = track
+                unallocated.level = level
+                unallocated.teacher = teacher
+                unallocated.status = EnrollmentStatus.ACTIVE
+                try:
+                    unallocated.save()
+                except DjangoValidationError as exc:
+                    raise as_drf_error(exc) from exc
+                enrollment = unallocated
+            else:
+                enrollment = StudentEnrollment(
+                    organization=organization,
+                    user=user,
+                    track=track,
+                    level=level,
+                    teacher=teacher,
+                    status=EnrollmentStatus.ACTIVE,
+                )
+                try:
+                    enrollment.save()
+                except DjangoValidationError as exc:
+                    raise as_drf_error(exc) from exc
+
+            # Ensure student holds OrganizationMembership
+            OrganizationMembership.objects.get_or_create(
                 organization=organization,
                 user=user,
-                track=track,
-                level=level,
-                teacher=teacher,
-                status=EnrollmentStatus.ACTIVE,
+                defaults={"role": OrganizationRole.STUDENT, "status": MembershipStatus.ACTIVE},
             )
-            try:
-                enrollment.save()
-            except DjangoValidationError as exc:
-                raise as_drf_error(exc) from exc
-
-        # Ensure student holds OrganizationMembership
-        OrganizationMembership.objects.get_or_create(
-            organization=organization,
-            user=user,
-            defaults={"role": OrganizationRole.STUDENT, "status": MembershipStatus.ACTIVE},
-        )
 
         return enrollment
 
@@ -461,7 +547,6 @@ class StudentEnrollmentUpdateSerializer(serializers.Serializer):
             raise as_drf_error(exc) from exc
         return enrollment
 
-from .models import OrganizationInvitation, InvitationStatus
 
 class OrganizationInvitationSerializer(serializers.ModelSerializer):
     email_delivery_status = serializers.CharField(read_only=True)
@@ -587,9 +672,9 @@ class OrganizationInvitationAcceptSerializer(serializers.Serializer):
             )
 
         # Role compatibility check
-        from accounts.models import Role
+        from accounts.models import Role, TEACHER_ROLES
         if invitation.role == OrganizationRole.TEACHER:
-            if user.role not in {Role.LEAD, Role.SUB}:
+            if user.role not in TEACHER_ROLES:
                 raise serializers.ValidationError(
                     {"detail": "Your account role is not compatible with a teacher invitation."}
                 )
@@ -626,13 +711,24 @@ class OrganizationInvitationAcceptSerializer(serializers.Serializer):
         return attrs
 
     def save(self):
-        invitation = self.validated_data["invitation"]
+        invitation_id = self.validated_data["invitation"].id
         user = self.context["request"].user
-        from django.db import transaction
         from .services import consume_invitation
 
         try:
             with transaction.atomic():
+                invitation = (
+                    OrganizationInvitation.objects.select_for_update()
+                    .select_related("organization")
+                    .filter(pk=invitation_id)
+                    .first()
+                )
+                if not invitation or invitation.status != InvitationStatus.PENDING:
+                    raise serializers.ValidationError({"token": "This invitation is no longer pending."})
+                if not invitation.is_valid():
+                    invitation.status = InvitationStatus.EXPIRED
+                    invitation.save(update_fields=["status"])
+                    raise serializers.ValidationError({"token": "This invitation has expired."})
                 membership = consume_invitation(invitation=invitation, user=user)
         except DjangoValidationError as exc:
             raise as_drf_error(exc) from exc
@@ -706,6 +802,7 @@ class OrganizationInvitationRegisterSerializer(serializers.Serializer):
 
         from accounts.models import Role
         INVITATION_ROLE_TO_ACCOUNT_ROLE = {
+            OrganizationRole.ADMIN: Role.LEAD,
             OrganizationRole.TEACHER: Role.SUB,
             OrganizationRole.PARENT: Role.PARENT,
             OrganizationRole.STUDENT: Role.STUDENT,
@@ -818,17 +915,16 @@ class OrganizationInvitationRegisterSerializer(serializers.Serializer):
                 raise as_drf_error(exc) from exc
             token, _ = Token.objects.get_or_create(user=user)
 
-
-            if user.role == Role.STUDENT and user.is_minor and parent_email:
+            if user.role == Role.PARENT:
+                from accounts.services import fulfill_pending_parent_links
+                fulfill_pending_parent_links(user)
+            elif user.role == Role.STUDENT and user.is_minor and parent_email:
                 from accounts.services import process_minor_student_parent_email
                 process_minor_student_parent_email(
                     student=user,
                     parent_email=parent_email,
                     organization=invitation.organization,
                 )
-            elif user.role == Role.PARENT:
-                from accounts.services import fulfill_pending_parent_links
-                fulfill_pending_parent_links(user)
 
         return {
             "key": token.key,

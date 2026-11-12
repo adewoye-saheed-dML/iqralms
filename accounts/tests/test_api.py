@@ -567,3 +567,97 @@ class AvatarAndProfileAPITests(APITestCase):
         self.assertEqual(del_resp.status_code, status.HTTP_200_OK)
         user.refresh_from_db()
         self.assertEqual(user.avatar_url, "")
+
+    def test_patch_me_cannot_overwrite_email_or_username(self):
+        user = StudentFactory(username="original_user", email="original@example.com")
+        self.client.force_authenticate(user=user)
+
+        resp = self.client.patch(
+            self.me_url,
+            {
+                "username": "hijacked_user",
+                "email": "victim@example.com",
+                "first_name": "Updated",
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        user.refresh_from_db()
+        self.assertEqual(user.username, "original_user")
+        self.assertEqual(user.email, "original@example.com")
+        self.assertEqual(user.first_name, "Updated")
+
+    def test_patch_me_and_avatar_upload_reject_svg_and_javascript_urls(self):
+        user = StudentFactory()
+        self.client.force_authenticate(user=user)
+
+        for bad_url in (
+            "javascript:alert(1)",
+            "data:image/svg+xml;base64,PHN2Zz48c2NyaXB0PmFsZXJ0KDEpPC9zY3JpcHQ+PC9zdmc+",
+        ):
+            patch_resp = self.client.patch(
+                self.me_url, {"avatar_url": bad_url}, format="json"
+            )
+            self.assertEqual(patch_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+            post_resp = self.client.post(
+                self.avatar_url, {"avatar_url": bad_url}, format="json"
+            )
+            self.assertEqual(post_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_avatar_rejects_corrupt_data_uri_and_corrupt_upload(self):
+        import base64
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        user = StudentFactory()
+        self.client.force_authenticate(user=user)
+
+        fake_png_b64 = base64.b64encode(b"not a real png payload").decode("ascii")
+        resp = self.client.post(
+            self.avatar_url,
+            {"avatar_url": f"data:image/png;base64,{fake_png_b64}"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        corrupt_file = SimpleUploadedFile(
+            "corrupt.png", b"not-an-image", content_type="image/png"
+        )
+        upload_resp = self.client.post(
+            self.avatar_url, {"avatar": corrupt_file}, format="multipart"
+        )
+        self.assertEqual(upload_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(upload_resp.data["detail"], "Invalid or unsupported image file.")
+
+    def test_logout_requires_auth_and_revokes_token(self):
+        from rest_framework.authtoken.models import Token
+
+        logout_url = reverse("rest_logout")
+        unauth_resp = self.client.post(logout_url)
+        self.assertEqual(unauth_resp.status_code, status.HTTP_401_UNAUTHORIZED)
+
+        user = StudentFactory()
+        token, _ = Token.objects.get_or_create(user=user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+        resp = self.client.post(logout_url)
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertFalse(Token.objects.filter(key=token.key).exists())
+
+    def test_register_rejects_duplicate_email_case_insensitive(self):
+        StudentFactory(email="Existing@Example.com")
+        resp = self.client.post(
+            reverse("rest_register"),
+            {
+                "username": "new_student_dup_email",
+                "email": "existing@example.com",
+                "password": "StrongPassword123!",
+                "first_name": "Test",
+                "last_name": "Student",
+                "role": "student",
+                "timezone": "UTC",
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("email", resp.data)
+

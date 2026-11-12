@@ -17,38 +17,44 @@ from /api/curriculum/placements/{id}/audio-url/. Do not add the route back — t
 storage backend's ``url()`` raises specifically so that trying to fails loudly.
 """
 
-from dj_rest_auth.views import (
-    LoginView,
-    LogoutView,
-    PasswordResetConfirmView,
-    PasswordResetView,
-)
 from django.contrib import admin
 from django.urls import include, path
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 
-from accounts.views import RegisterView
+from accounts.views import (
+    CustomLoginView,
+    CustomLogoutView,
+    CustomPasswordResetConfirmView,
+    CustomPasswordResetView,
+    RegisterView,
+)
+from billing.platform_admin_views import PlatformContactInquiryView
 from payments.views import UnifiedPaystackWebhookView
+
+
+class PasswordResetConfirmByUrlView(CustomPasswordResetConfirmView):
+    schema = None
+
 
 urlpatterns = [
     path("admin/", admin.site.urls),
     # Auth
     path("api/auth/register/", RegisterView.as_view(), name="rest_register"),
-    path("api/auth/login/", LoginView.as_view(), name="rest_login"),
-    path("api/auth/logout/", LogoutView.as_view(), name="rest_logout"),
+    path("api/auth/login/", CustomLoginView.as_view(), name="rest_login"),
+    path("api/auth/logout/", CustomLogoutView.as_view(), name="rest_logout"),
     path(
         "api/auth/password/reset/",
-        PasswordResetView.as_view(),
+        CustomPasswordResetView.as_view(),
         name="rest_password_reset",
     ),
     path(
         "api/auth/password/reset/confirm/",
-        PasswordResetConfirmView.as_view(),
+        CustomPasswordResetConfirmView.as_view(),
         name="rest_password_reset_confirm",
     ),
     path(
         "api/auth/password/reset/confirm/<str:uidb64>/<str:token>/",
-        PasswordResetConfirmView.as_view(),
+        PasswordResetConfirmByUrlView.as_view(),
         name="password_reset_confirm",
     ),
     # Resources
@@ -65,6 +71,7 @@ urlpatterns = [
     path("api/billing/", include("billing.urls")),
     path("api/payments/", include("payments.urls")),
     path("api/platform-admin/", include("billing.platform_admin_urls")),
+    path("api/contact/", PlatformContactInquiryView.as_view(), name="public_contact_inquiry"),
     # Unified Paystack Webhook (Single canonical endpoint for all Paystack events)
     path(
         "api/webhooks/paystack/",

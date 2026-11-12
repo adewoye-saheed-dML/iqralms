@@ -46,6 +46,7 @@ from .models import (
     User,
 )
 from .utils import normalize_signup_code, to_user_timezone
+from .validators import validate_safe_image_url
 
 #: Roles a member of the public may sign themselves up as.
 SELF_REGISTERABLE_ROLES = (
@@ -61,18 +62,21 @@ class CustomLoginSerializer(DefaultLoginSerializer):
     """Custom login serializer that safely handles multiple users with the same email."""
 
     def get_auth_user_using_orm(self, username, email, password):
-        from django.contrib.auth import get_user_model
         UserModel = get_user_model()
         if email:
-            try:
-                user = UserModel.objects.get(email__iexact=email)
-                username = user.get_username()
-            except UserModel.MultipleObjectsReturned:
-                user = UserModel.objects.filter(email__iexact=email).order_by("-date_joined").first()
-                if user:
-                    username = user.get_username()
-            except UserModel.DoesNotExist:
-                pass
+            candidates = list(
+                UserModel.objects.filter(email__iexact=email).order_by("id")
+            )
+            if candidates:
+                matched_user = next(
+                    (
+                        u
+                        for u in candidates
+                        if password and u.check_password(password) and u.is_active
+                    ),
+                    candidates[0],
+                )
+                username = matched_user.get_username()
         return super().get_auth_user_using_orm(username, email, password)
 
 
@@ -126,7 +130,10 @@ class UserSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             "id",
+            "username",
+            "email",
             "role",
+            "date_of_birth",
             "is_minor",
             "is_fully_active",
             "is_staff",
@@ -135,6 +142,17 @@ class UserSerializer(serializers.ModelSerializer):
             "teacher_profile",
             "date_joined",
         ]
+
+    def validate_avatar_url(self, value: str) -> str:
+        try:
+            return validate_safe_image_url(
+                value,
+                max_length=3_000_000,
+                svg_error="SVG data URIs are not permitted for profile avatars.",
+                invalid_error="Invalid avatar URL format. Must be an http/https URL or raster image data URI.",
+            )
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages[0]) from exc
 
     def get_date_joined_local(self, obj) -> str:
         """date_joined rendered in the user's own timezone (stored as UTC)."""
@@ -203,6 +221,14 @@ class RegisterSerializer(serializers.ModelSerializer):
             "timezone": {"required": True, "allow_blank": False},
         }
 
+    def validate_email(self, value):
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError("Email address is required.")
+        if User.objects.filter(email__iexact=cleaned).exists():
+            raise serializers.ValidationError("A user with this email address already exists.")
+        return cleaned
+
     def validate_password(self, value):
         validate_password(value)
         return value
@@ -222,7 +248,6 @@ class RegisterSerializer(serializers.ModelSerializer):
             dob = datetime.date(birth_year, 1, 1)
             attrs["date_of_birth"] = dob
 
-        role = attrs.get("role")
         parent_email = (attrs.get("parent_email") or "").strip()
         if parent_email:
             if parent_email.lower() == attrs.get("email", "").strip().lower():
@@ -357,23 +382,24 @@ class OrganizationTeacherConfigurationSerializer(serializers.ModelSerializer):
         return name or u.username
 
     def get_declared_weekly_hours(self, obj) -> float:
-        try:
-            from scheduling.models import Availability
-            windows = Availability.objects.filter(
-                organization=obj.membership.organization,
-                teacher=obj.membership.user,
-            )
-            total_minutes = 0
-            for w in windows:
-                if w.start_time_utc and w.end_time_utc:
-                    sh, sm = w.start_time_utc.hour, w.start_time_utc.minute
-                    eh, em = w.end_time_utc.hour, w.end_time_utc.minute
-                    diff = (eh * 60 + em) - (sh * 60 + sm)
-                    if diff > 0:
-                        total_minutes += diff
-            return round(total_minutes / 60, 1)
-        except Exception:
-            return 0.0
+        hours_map = self.context.get("declared_weekly_hours_map")
+        if hours_map is not None and obj.membership.user_id in hours_map:
+            return hours_map[obj.membership.user_id]
+        from scheduling.models import Availability
+
+        windows = Availability.objects.filter(
+            organization_id=obj.membership.organization_id,
+            teacher_id=obj.membership.user_id,
+        ).only("start_time_utc", "end_time_utc")
+        total_minutes = 0
+        for w in windows:
+            if w.start_time_utc and w.end_time_utc:
+                sh, sm = w.start_time_utc.hour, w.start_time_utc.minute
+                eh, em = w.end_time_utc.hour, w.end_time_utc.minute
+                diff = (eh * 60 + em) - (sh * 60 + sm)
+                if diff > 0:
+                    total_minutes += diff
+        return round(total_minutes / 60, 1)
 
 
 class OrganizationTeacherConfigurationCreateSerializer(serializers.Serializer):
@@ -635,14 +661,19 @@ class CustomPasswordResetConfirmSerializer(serializers.Serializer):
         sanitized_uid = sanitize_reset_param(raw_uid, is_uid=True)
         sanitized_token = sanitize_reset_param(raw_token, is_uid=False)
 
-        user = self._resolve_user(sanitized_uid, raw_uid)
-        if not user:
+        candidate_users = self._resolve_candidate_users(sanitized_uid, raw_uid)
+        if not candidate_users:
             raise serializers.ValidationError({"uid": [_("Invalid value")]})
-        self.user = user
 
-        token_valid = self._verify_token(user, sanitized_token, raw_token)
-        if not token_valid:
+        matched_user = None
+        for candidate_user in candidate_users:
+            if self._verify_token(candidate_user, sanitized_token, raw_token):
+                matched_user = candidate_user
+                break
+
+        if not matched_user:
             raise serializers.ValidationError({"token": [_("Invalid value")]})
+        self.user = matched_user
 
         attrs["uid"] = sanitized_uid
         attrs["token"] = sanitized_token
@@ -661,7 +692,7 @@ class CustomPasswordResetConfirmSerializer(serializers.Serializer):
 
         return attrs
 
-    def _resolve_user(self, sanitized_uid: str, raw_uid: str):
+    def _resolve_candidate_users(self, sanitized_uid: str, raw_uid: str) -> list:
         UserModel = get_user_model()
         candidates = [sanitized_uid]
         if raw_uid and raw_uid not in candidates:
@@ -672,15 +703,20 @@ class CustomPasswordResetConfirmSerializer(serializers.Serializer):
             elif c.lower().startswith("3d") and len(c) > 2:
                 candidates.append(c[2:])
 
+        users = []
+        seen_pks = set()
         for candidate in candidates:
             if not candidate:
                 continue
             try:
                 decoded_pk = force_str(urlsafe_base64_decode(candidate))
-                return UserModel._default_manager.get(pk=decoded_pk)
+                user = UserModel._default_manager.get(pk=decoded_pk)
+                if user.pk not in seen_pks:
+                    seen_pks.add(user.pk)
+                    users.append(user)
             except (TypeError, ValueError, OverflowError, UserModel.DoesNotExist):
                 continue
-        return None
+        return users
 
     def _verify_token(self, user, sanitized_token: str, raw_token: str) -> bool:
         candidates = [sanitized_token]
@@ -700,4 +736,9 @@ class CustomPasswordResetConfirmSerializer(serializers.Serializer):
         return False
 
     def save(self):
-        return self.set_password_form.save()
+        with transaction.atomic():
+            user = self.set_password_form.save()
+            from rest_framework.authtoken.models import Token
+
+            Token.objects.filter(user=user).delete()
+            return user

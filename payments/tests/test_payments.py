@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from django.conf import settings
 from django.core.exceptions import ValidationError
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
@@ -895,3 +895,150 @@ class VisibilityAndScopingTests(TestCase):
         # Cross-tenant: Owner of Org A attempts to view Org B
         res_cross = self.client.get(f"/api/payments/organization/?organization_id={self.other_agreement.organization.pk}")
         self.assertEqual(res_cross.status_code, 403)
+
+
+class PaystackHardeningTests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        self.agreement = PricingAgreementFactory()
+        self.org = self.agreement.organization
+        self.student = self.agreement.student
+        self.student.is_minor = False
+        self.student.save(update_fields=["is_minor"])
+
+    @override_settings(DEBUG=True, PAYSTACK_SECRET_KEY="", PAYSTACK_MOCK_RESOLVE=True)
+    def test_paystack_client_never_simulates_without_key(self):
+        from payments.paystack import PaystackAPIError, PaystackClient
+
+        client = PaystackClient()
+        with self.assertRaises(PaystackAPIError) as ctx1:
+            client.resolve_account_number("0123456789", "058")
+        self.assertEqual(ctx1.exception.status_code, 503)
+
+        with self.assertRaises(PaystackAPIError) as ctx2:
+            client.fetch_subaccount("ACCT_123")
+        self.assertEqual(ctx2.exception.status_code, 503)
+
+        with self.assertRaises(PaystackAPIError) as ctx3:
+            client.initialize_transaction(
+                email="parent@example.com",
+                amount_kobo=100000,
+                reference="ref_no_sim_1",
+            )
+        self.assertEqual(ctx3.exception.status_code, 503)
+
+    @override_settings(DEBUG=True, PAYSTACK_SECRET_KEY="sk_test_placeholder_123")
+    def test_bank_list_fails_loudly_without_key_instead_of_fake_banks(self):
+        self.client.force_authenticate(user=self.student)
+        res = self.client.get("/api/payments/banks/?country=nigeria")
+        self.assertEqual(res.status_code, 503)
+
+        bad_res = self.client.get("/api/payments/banks/?country=123!!")
+        self.assertEqual(bad_res.status_code, 400)
+
+    def test_payment_initialize_rejects_non_http_callback_url(self):
+        self.client.force_authenticate(user=self.student)
+        res = self.client.post(
+            "/api/payments/initialize/",
+            {
+                "pricing_agreement_id": self.agreement.pk,
+                "callback_url": "ftp://evil.example.com/cb",
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn("callback_url", res.data)
+
+    @patch.object(settings, "PAYSTACK_SECRET_KEY", "test_paystack_secret")
+    def test_tuition_webhook_rejects_invalid_amount_and_status(self):
+        payment = FamilyPaymentFactory(
+            pricing_agreement=self.agreement,
+            student=self.student,
+            organization=self.org,
+            initiated_by=self.student,
+            amount=Decimal("25000.00"),
+            currency="NGN",
+            paystack_reference="ref_tuition_bad_1",
+            status=FamilyPaymentStatus.PENDING,
+        )
+
+        def sign(body_bytes: bytes) -> str:
+            return hmac.new(b"test_paystack_secret", body_bytes, hashlib.sha512).hexdigest()
+
+        bad_status_payload = json.dumps({
+            "id": "evt_status_" + ("x" * 110),
+            "event": "charge.success",
+            "data": {
+                "reference": payment.paystack_reference,
+                "status": "failed",
+                "amount": 2500000,
+                "currency": "NGN",
+            },
+        }).encode("utf-8")
+        res1 = self.client.post(
+            "/api/payments/webhook/",
+            data=bad_status_payload,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sign(bad_status_payload),
+        )
+        self.assertEqual(res1.status_code, 200)
+        self.assertEqual(res1.data["message"], "status_mismatch")
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, FamilyPaymentStatus.PENDING)
+
+        bad_amt_payload = json.dumps({
+            "event": "charge.success",
+            "data": {
+                "reference": payment.paystack_reference,
+                "status": "success",
+                "amount": "not_an_int",
+                "currency": "NGN",
+            },
+        }).encode("utf-8")
+        res2 = self.client.post(
+            "/api/payments/webhook/",
+            data=bad_amt_payload,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sign(bad_amt_payload),
+        )
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.data["message"], "invalid_amount")
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, FamilyPaymentStatus.PENDING)
+
+        ok_payload = json.dumps({
+            "id": "evt_long_" + ("y" * 120),
+            "event": "charge.success",
+            "data": {
+                "reference": payment.paystack_reference,
+                "status": "success",
+                "amount": 2500000,
+                "currency": "NGN",
+            },
+        }).encode("utf-8")
+        res3 = self.client.post(
+            "/api/payments/webhook/",
+            data=ok_payload,
+            content_type="application/json",
+            HTTP_X_PAYSTACK_SIGNATURE=sign(ok_payload).upper(),
+        )
+        self.assertEqual(res3.status_code, 200)
+        self.assertEqual(res3.data["message"], "processed")
+        payment.refresh_from_db()
+        self.assertEqual(payment.status, FamilyPaymentStatus.PAID)
+
+    def test_non_superuser_staff_cannot_bypass_academy_ownership(self):
+        staff_user = User.objects.create_user(
+            username="plain_staff",
+            email="staff@academy.com",
+            role=Role.TEACHER,
+            is_staff=True,
+        )
+        self.client.force_authenticate(user=staff_user)
+
+        res1 = self.client.get(f"/api/payments/subaccount/status/?organization_id={self.org.pk}")
+        self.assertEqual(res1.status_code, 403)
+
+        res2 = self.client.get(f"/api/payments/organization/?organization_id={self.org.pk}")
+        self.assertEqual(res2.status_code, 403)
+

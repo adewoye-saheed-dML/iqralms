@@ -14,7 +14,9 @@ paths:
   /api/accounts/me/:
     get:
       operationId: accounts_me_retrieve
-      description: GET /api/accounts/me/ — the logged-in user's own profile.
+      description: |-
+        GET /api/accounts/me/ — the logged-in user's own profile.
+        PATCH /api/accounts/me/ — update profile fields (first_name, last_name, timezone, avatar_url).
       tags:
       - accounts
       security:
@@ -27,6 +29,106 @@ paths:
               schema:
                 $ref: '#/components/schemas/User'
           description: ''
+    put:
+      operationId: accounts_me_update
+      description: |-
+        GET /api/accounts/me/ — the logged-in user's own profile.
+        PATCH /api/accounts/me/ — update profile fields (first_name, last_name, timezone, avatar_url).
+      tags:
+      - accounts
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/User'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/User'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/User'
+        required: true
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+          description: ''
+    patch:
+      operationId: accounts_me_partial_update
+      description: |-
+        GET /api/accounts/me/ — the logged-in user's own profile.
+        PATCH /api/accounts/me/ — update profile fields (first_name, last_name, timezone, avatar_url).
+      tags:
+      - accounts
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatchedUser'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PatchedUser'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PatchedUser'
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+          description: ''
+  /api/accounts/me/avatar/:
+    post:
+      operationId: accounts_me_avatar_create
+      description: |-
+        POST /api/accounts/me/avatar/ — upload or set a user headshot.
+        DELETE /api/accounts/me/avatar/ — remove user headshot.
+      tags:
+      - accounts
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/User'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/User'
+          application/json:
+            schema:
+              $ref: '#/components/schemas/User'
+        required: true
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+          description: ''
+    delete:
+      operationId: accounts_me_avatar_destroy
+      description: |-
+        POST /api/accounts/me/avatar/ — upload or set a user headshot.
+        DELETE /api/accounts/me/avatar/ — remove user headshot.
+      tags:
+      - accounts
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '204':
+          description: No response body
   /api/accounts/my-children/:
     get:
       operationId: accounts_my_children_list
@@ -1657,10 +1759,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/SessionalExamQuestion'
           description: ''
+  /api/assessment/organizations/{organization_pk}/sessional-exams/{id}/questions/{question_pk}/:
     patch:
       operationId: assessment_organizations_sessional_exams_questions_partial_update
-      description: Manage individual questions and their mark allotted for a Sessional
-        Exam.
+      description: Update or delete a specific question on a Sessional Exam.
       parameters:
       - in: path
         name: id
@@ -1669,6 +1771,11 @@ paths:
         required: true
       - in: path
         name: organization_pk
+        schema:
+          type: integer
+        required: true
+      - in: path
+        name: question_pk
         schema:
           type: integer
         required: true
@@ -1697,119 +1804,7 @@ paths:
           description: ''
     delete:
       operationId: assessment_organizations_sessional_exams_questions_destroy
-      description: Manage individual questions and their mark allotted for a Sessional
-        Exam.
-      parameters:
-      - in: path
-        name: id
-        schema:
-          type: integer
-        required: true
-      - in: path
-        name: organization_pk
-        schema:
-          type: integer
-        required: true
-      tags:
-      - assessment
-      security:
-      - tokenAuth: []
-      - cookieAuth: []
-      responses:
-        '204':
-          description: Question deleted
-  /api/assessment/organizations/{organization_pk}/sessional-exams/{id}/questions/{question_pk}/:
-    post:
-      operationId: assessment_organizations_sessional_exams_questions_create_2
-      description: Manage individual questions and their mark allotted for a Sessional
-        Exam.
-      parameters:
-      - in: path
-        name: id
-        schema:
-          type: integer
-        required: true
-      - in: path
-        name: organization_pk
-        schema:
-          type: integer
-        required: true
-      - in: path
-        name: question_pk
-        schema:
-          type: integer
-        required: true
-      tags:
-      - assessment
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/SessionalExamQuestion'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/SessionalExamQuestion'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/SessionalExamQuestion'
-        required: true
-      security:
-      - tokenAuth: []
-      - cookieAuth: []
-      responses:
-        '201':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SessionalExamQuestion'
-          description: ''
-    patch:
-      operationId: assessment_organizations_sessional_exams_questions_partial_update_2
-      description: Manage individual questions and their mark allotted for a Sessional
-        Exam.
-      parameters:
-      - in: path
-        name: id
-        schema:
-          type: integer
-        required: true
-      - in: path
-        name: organization_pk
-        schema:
-          type: integer
-        required: true
-      - in: path
-        name: question_pk
-        schema:
-          type: integer
-        required: true
-      tags:
-      - assessment
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/PatchedSessionalExamQuestion'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/PatchedSessionalExamQuestion'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/PatchedSessionalExamQuestion'
-      security:
-      - tokenAuth: []
-      - cookieAuth: []
-      responses:
-        '200':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SessionalExamQuestion'
-          description: ''
-    delete:
-      operationId: assessment_organizations_sessional_exams_questions_destroy_2
-      description: Manage individual questions and their mark allotted for a Sessional
-        Exam.
+      description: Update or delete a specific question on a Sessional Exam.
       parameters:
       - in: path
         name: id
@@ -2518,14 +2513,7 @@ paths:
   /api/auth/login/:
     post:
       operationId: auth_login_create
-      description: |-
-        Check the credentials and return the REST Token
-        if the credentials are valid and authenticated.
-        Calls Django Auth login method to register User ID
-        in Django session framework
-
-        Accept the following POST parameters: username, password
-        Return the REST Framework Token Object's key.
+      description: POST /api/auth/login/ with dedicated rate-limit scope.
       tags:
       - auth
       requestBody:
@@ -2549,37 +2537,37 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Token'
+                $ref: '#/components/schemas/CustomLogin'
           description: ''
   /api/auth/logout/:
-    post:
-      operationId: auth_logout_create
-      description: |-
-        Calls Django logout method and delete the Token object
-        assigned to the current User object.
-
-        Accepts/Returns nothing.
+    get:
+      operationId: auth_logout_retrieve
+      description: POST /api/auth/logout/ requiring auth and revoking the user's API
+        token.
       tags:
       - auth
       security:
       - tokenAuth: []
       - cookieAuth: []
-      - {}
       responses:
         '200':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RestAuthDetail'
-          description: ''
+          description: No response body
+    post:
+      operationId: auth_logout_create
+      description: POST /api/auth/logout/ requiring auth and revoking the user's API
+        token.
+      tags:
+      - auth
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          description: No response body
   /api/auth/password/reset/:
     post:
       operationId: auth_password_reset_create
-      description: |-
-        Calls Django Auth PasswordResetForm save method.
-
-        Accepts the following POST parameters: email
-        Returns the success/fail message.
+      description: POST /api/auth/password/reset/ with strict rate-limit scope.
       tags:
       - auth
       requestBody:
@@ -2603,31 +2591,26 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/RestAuthDetail'
+                $ref: '#/components/schemas/CustomPasswordReset'
           description: ''
   /api/auth/password/reset/confirm/:
     post:
       operationId: auth_password_reset_confirm_create
-      description: |-
-        Password reset e-mail link is confirmed, therefore
-        this resets the user's password.
-
-        Accepts the following POST parameters: token, uid,
-            new_password1, new_password2
-        Returns the success/fail message.
+      description: POST /api/auth/password/reset/confirm/ with dedicated rate-limit
+        scope.
       tags:
       - auth
       requestBody:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/PasswordResetConfirm'
+              $ref: '#/components/schemas/CustomPasswordResetConfirm'
           application/x-www-form-urlencoded:
             schema:
-              $ref: '#/components/schemas/PasswordResetConfirm'
+              $ref: '#/components/schemas/CustomPasswordResetConfirm'
           multipart/form-data:
             schema:
-              $ref: '#/components/schemas/PasswordResetConfirm'
+              $ref: '#/components/schemas/CustomPasswordResetConfirm'
         required: true
       security:
       - tokenAuth: []
@@ -2638,53 +2621,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/RestAuthDetail'
-          description: ''
-  /api/auth/password/reset/confirm/{uidb64}/{token}/:
-    post:
-      operationId: auth_password_reset_confirm_create_2
-      description: |-
-        Password reset e-mail link is confirmed, therefore
-        this resets the user's password.
-
-        Accepts the following POST parameters: token, uid,
-            new_password1, new_password2
-        Returns the success/fail message.
-      parameters:
-      - in: path
-        name: token
-        schema:
-          type: string
-        required: true
-      - in: path
-        name: uidb64
-        schema:
-          type: string
-        required: true
-      tags:
-      - auth
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/PasswordResetConfirm'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/PasswordResetConfirm'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/PasswordResetConfirm'
-        required: true
-      security:
-      - tokenAuth: []
-      - cookieAuth: []
-      - {}
-      responses:
-        '200':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RestAuthDetail'
+                $ref: '#/components/schemas/CustomPasswordResetConfirm'
           description: ''
   /api/auth/register/:
     post:
@@ -2871,6 +2808,33 @@ paths:
       responses:
         '200':
           description: Webhook event processed or acknowledged.
+  /api/contact/:
+    post:
+      operationId: contact_create
+      description: Public endpoint for prospective academies and users to send support/onboarding
+        inquiries.
+      summary: Submit Institutional Contact / Onboarding Inquiry
+      tags:
+      - platform-admin
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlatformContactInquiry'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PlatformContactInquiry'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PlatformContactInquiry'
+        required: true
+      security:
+      - {}
+      responses:
+        '201':
+          description: Inquiry received and dispatched.
+        '503':
+          description: Email dispatch unavailable.
   /api/curriculum/organizations/{organization_pk}/levels/:
     get:
       operationId: curriculum_organizations_levels_list
@@ -4959,10 +4923,10 @@ paths:
       description: |-
         GET /api/organizations/<organization_pk>/students/mine/ — role-specific student list.
 
-        - Teachers/Lead teachers read students assigned to them via Booking in this academy.
+        - Teachers/Lead teachers read students assigned to them via Booking or Enrollment in this academy.
         - Parents read their linked children enrolled in this academy.
         - Owners/Admins read all enrolled students in this academy.
-        - Students are denied access.
+        - Students read their own enrollments in this academy.
       parameters:
       - in: path
         name: organization_pk
@@ -5105,6 +5069,81 @@ paths:
           description: Not authenticated.
         '403':
           description: Only owner or admin can edit organization settings.
+  /api/organizations/{id}/branding/:
+    get:
+      operationId: organizations_branding_retrieve
+      description: GET/POST/DELETE /api/organizations/{id}/branding/ — persist academy
+        branding in PostgreSQL.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - organizations
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Organization'
+          description: ''
+    post:
+      operationId: organizations_branding_create
+      description: GET/POST/DELETE /api/organizations/{id}/branding/ — persist academy
+        branding in PostgreSQL.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - organizations
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Organization'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/Organization'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/Organization'
+        required: true
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Organization'
+          description: ''
+    delete:
+      operationId: organizations_branding_destroy
+      description: GET/POST/DELETE /api/organizations/{id}/branding/ — persist academy
+        branding in PostgreSQL.
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - organizations
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '204':
+          description: No response body
   /api/organizations/mine/:
     get:
       operationId: organizations_mine_list
@@ -5907,6 +5946,33 @@ paths:
                 items:
                   $ref: '#/components/schemas/PlatformAnnouncement'
           description: ''
+  /api/platform-admin/contact/:
+    post:
+      operationId: platform_admin_contact_create
+      description: Public endpoint for prospective academies and users to send support/onboarding
+        inquiries.
+      summary: Submit Institutional Contact / Onboarding Inquiry
+      tags:
+      - platform-admin
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlatformContactInquiry'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PlatformContactInquiry'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PlatformContactInquiry'
+        required: true
+      security:
+      - {}
+      responses:
+        '201':
+          description: Inquiry received and dispatched.
+        '503':
+          description: Email dispatch unavailable.
   /api/platform-admin/onboarding-dispatches/:
     get:
       operationId: platform_admin_onboarding_dispatches_list
@@ -7014,60 +7080,10 @@ paths:
         '404':
           description: Cohort or student not found
   /api/scheduling/organizations/{organization_pk}/cohorts/{id}/students/{student_id}/:
-    post:
-      operationId: scheduling_organizations_cohorts_students_create_2
-      description: |-
-        POST /api/scheduling/organizations/{id}/cohorts/{pk}/students/ — add a student to cohort.
-        DELETE /api/scheduling/organizations/{id}/cohorts/{pk}/students/<student_id>/ — remove student.
-      parameters:
-      - in: path
-        name: id
-        schema:
-          type: integer
-        required: true
-      - in: path
-        name: organization_pk
-        schema:
-          type: integer
-        required: true
-      - in: path
-        name: student_id
-        schema:
-          type: integer
-        required: true
-      tags:
-      - scheduling
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/CohortStudentAction'
-          application/x-www-form-urlencoded:
-            schema:
-              $ref: '#/components/schemas/CohortStudentAction'
-          multipart/form-data:
-            schema:
-              $ref: '#/components/schemas/CohortStudentAction'
-        required: true
-      security:
-      - tokenAuth: []
-      - cookieAuth: []
-      responses:
-        '201':
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CohortDetail'
-          description: ''
-        '400':
-          description: Invalid student role, not in academy, or cohort full
-        '404':
-          description: Cohort or student not found
     delete:
-      operationId: scheduling_organizations_cohorts_students_destroy_2
-      description: |-
-        POST /api/scheduling/organizations/{id}/cohorts/{pk}/students/ — add a student to cohort.
-        DELETE /api/scheduling/organizations/{id}/cohorts/{pk}/students/<student_id>/ — remove student.
+      operationId: scheduling_organizations_cohorts_student_remove_by_id
+      description: DELETE /api/scheduling/organizations/{id}/cohorts/{pk}/students/{student_id}/
+        — remove a student from a cohort.
       parameters:
       - in: path
         name: id
@@ -8082,7 +8098,9 @@ components:
           type: integer
           readOnly: true
         student:
-          type: string
+          type: object
+          additionalProperties: {}
+          nullable: true
           readOnly: true
         audio_recording:
           type: string
@@ -8104,7 +8122,9 @@ components:
           format: date-time
           readOnly: true
         graded_by:
-          type: string
+          type: object
+          additionalProperties: {}
+          nullable: true
           readOnly: true
         graded_at:
           type: string
@@ -8698,7 +8718,7 @@ components:
           readOnly: true
         status:
           allOf:
-          - $ref: '#/components/schemas/ClassSessionRecordingStatusEnum'
+          - $ref: '#/components/schemas/RecordingStatusEnum'
           readOnly: true
         metadata:
           readOnly: true
@@ -8733,16 +8753,6 @@ components:
       - title
       - track_name
       - video_room_name
-    ClassSessionRecordingStatusEnum:
-      enum:
-      - ready
-      - processing
-      - purged
-      type: string
-      description: |-
-        * `ready` - Ready
-        * `processing` - Processing
-        * `purged` - Purged
     Cohort:
       type: object
       description: |-
@@ -8988,13 +8998,57 @@ components:
       - password
     CustomPasswordReset:
       type: object
-      description: Custom password reset serializer providing frontend URL context.
+      description: Custom password reset serializer providing frontend URL context
+        and HTML template.
       properties:
         email:
           type: string
           format: email
       required:
       - email
+    CustomPasswordResetConfirm:
+      type: object
+      description: |-
+        Custom password reset confirmation serializer that tolerates Quoted-Printable (QP)
+
+        artifacts, accepts either `uid` or `uidb64`, handles URL kwargs fallback, and provides
+        clear, actionable password validation error feedback.
+      properties:
+        new_password1:
+          type: string
+          maxLength: 128
+        new_password2:
+          type: string
+          maxLength: 128
+        uid:
+          type: string
+        uidb64:
+          type: string
+        token:
+          type: string
+      required:
+      - new_password1
+      - new_password2
+    DeliveryStatusEnum:
+      enum:
+      - pending
+      - sent
+      - delivered
+      - failed
+      type: string
+      description: |-
+        * `pending` - Pending
+        * `sent` - Sent
+        * `delivered` - Delivered
+        * `failed` - Failed
+    EnrollmentStatusEnum:
+      enum:
+      - active
+      - inactive
+      type: string
+      description: |-
+        * `active` - Active
+        * `inactive` - Inactive
     EventTypeEnum:
       enum:
       - booking_confirmed
@@ -9425,7 +9479,7 @@ components:
           readOnly: true
         status:
           allOf:
-          - $ref: '#/components/schemas/ImportJobResponseStatusEnum'
+          - $ref: '#/components/schemas/ImportStatusEnum'
           readOnly: true
         column_mapping:
           readOnly: true
@@ -9499,7 +9553,19 @@ components:
       - status
       - updated_count
       - valid_row_count
-    ImportJobResponseStatusEnum:
+    ImportJobValidate:
+      type: object
+      properties:
+        file:
+          type: string
+          format: uri
+        kind:
+          $ref: '#/components/schemas/KindEnum'
+        column_mapping: {}
+      required:
+      - file
+      - kind
+    ImportStatusEnum:
       enum:
       - uploaded
       - validated
@@ -9515,18 +9581,6 @@ components:
         * `running` - Running
         * `completed` - Completed
         * `partially_completed` - Partially Completed
-    ImportJobValidate:
-      type: object
-      properties:
-        file:
-          type: string
-          format: uri
-        kind:
-          $ref: '#/components/schemas/KindEnum'
-        column_mapping: {}
-      required:
-      - file
-      - kind
     InvitableOrganizationRoleEnum:
       enum:
       - admin
@@ -9539,6 +9593,18 @@ components:
         * `teacher` - teacher
         * `parent` - parent
         * `student` - student
+    InvitationStatusEnum:
+      enum:
+      - pending
+      - accepted
+      - expired
+      - revoked
+      type: string
+      description: |-
+        * `pending` - Pending
+        * `accepted` - Accepted
+        * `expired` - Expired
+        * `revoked` - Revoked
     KindEnum:
       enum:
       - teachers
@@ -9929,7 +9995,12 @@ components:
         is_fully_active:
           type: boolean
           readOnly: true
+        avatar_url:
+          type: string
+          readOnly: true
+          description: Direct URL or data URL to the user's profile headshot image.
       required:
+      - avatar_url
       - date_of_birth
       - email
       - first_name
@@ -10472,7 +10543,7 @@ components:
           description: Provider adapter identifier (e.g., 'email_smtp', 'meta_whatsapp').
         status:
           allOf:
-          - $ref: '#/components/schemas/NotificationDeliveryStatusEnum'
+          - $ref: '#/components/schemas/DeliveryStatusEnum'
           readOnly: true
           description: |-
             Delivery status outcome.
@@ -10531,18 +10602,6 @@ components:
       - provider_message_id
       - status
       - status_display
-    NotificationDeliveryStatusEnum:
-      enum:
-      - pending
-      - sent
-      - delivered
-      - failed
-      type: string
-      description: |-
-        * `pending` - Pending
-        * `sent` - Sent
-        * `delivered` - Delivered
-        * `failed` - Failed
     NullEnum:
       enum:
       - null
@@ -10604,6 +10663,17 @@ components:
           description: Operating currency for tuition and billing (e.g. USD, EUR,
             GBP, NGN).
           maxLength: 3
+        logo_url:
+          type: string
+          description: Academy custom logo or icon URL/data URI.
+        primary_color:
+          type: string
+          description: 'Academy primary display hex color (e.g. #044b36).'
+          maxLength: 16
+        accent_color:
+          type: string
+          description: Optional secondary accent hex color.
+          maxLength: 16
         video_provider:
           allOf:
           - $ref: '#/components/schemas/OrganizationVideoProviderEnum'
@@ -10673,7 +10743,7 @@ components:
             * `student` - Student
         status:
           allOf:
-          - $ref: '#/components/schemas/OrganizationInvitationStatusEnum'
+          - $ref: '#/components/schemas/InvitationStatusEnum'
           readOnly: true
         expires_at:
           type: string
@@ -10806,18 +10876,6 @@ components:
       - key
       - membership
       - user
-    OrganizationInvitationStatusEnum:
-      enum:
-      - pending
-      - accepted
-      - expired
-      - revoked
-      type: string
-      description: |-
-        * `pending` - Pending
-        * `accepted` - Accepted
-        * `expired` - Expired
-        * `revoked` - Revoked
     OrganizationMembership:
       type: object
       description: |-
@@ -11154,25 +11212,6 @@ components:
       required:
       - student
       - student_code
-    PasswordResetConfirm:
-      type: object
-      description: Serializer for confirming a password reset attempt.
-      properties:
-        new_password1:
-          type: string
-          maxLength: 128
-        new_password2:
-          type: string
-          maxLength: 128
-        uid:
-          type: string
-        token:
-          type: string
-      required:
-      - new_password1
-      - new_password2
-      - token
-      - uid
     PatchedAssessmentRubricUpdate:
       type: object
       description: |-
@@ -11351,6 +11390,17 @@ components:
           description: Operating currency for tuition and billing (e.g. USD, EUR,
             GBP, NGN).
           maxLength: 3
+        logo_url:
+          type: string
+          description: Academy custom logo or icon URL/data URI.
+        primary_color:
+          type: string
+          description: 'Academy primary display hex color (e.g. #044b36).'
+          maxLength: 16
+        accent_color:
+          type: string
+          description: Optional secondary accent hex color.
+          maxLength: 16
         video_provider:
           allOf:
           - $ref: '#/components/schemas/OrganizationVideoProviderEnum'
@@ -11690,7 +11740,7 @@ components:
       description: Updating a student's enrollment status.
       properties:
         status:
-          $ref: '#/components/schemas/StudentEnrollmentUpdateStatusEnum'
+          $ref: '#/components/schemas/EnrollmentStatusEnum'
         track_id:
           type: integer
           nullable: true
@@ -11755,6 +11805,82 @@ components:
           type: string
           maxLength: 80
           pattern: ^[-a-zA-Z0-9_]+$
+    PatchedUser:
+      type: object
+      description: The requesting user's own profile.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        username:
+          type: string
+          readOnly: true
+          description: Required. 150 characters or fewer. Letters, digits and @/./+/-/_
+            only.
+        email:
+          type: string
+          format: email
+          readOnly: true
+          title: Email address
+        first_name:
+          type: string
+          maxLength: 150
+        last_name:
+          type: string
+          maxLength: 150
+        role:
+          allOf:
+          - $ref: '#/components/schemas/RoleEnum'
+          readOnly: true
+        timezone:
+          type: string
+          description: IANA zone name, e.g. 'Africa/Lagos'. Required at signup.
+          maxLength: 64
+        date_of_birth:
+          type: string
+          format: date
+          readOnly: true
+          nullable: true
+        is_minor:
+          type: boolean
+          readOnly: true
+          description: Snapshot computed from date_of_birth at signup. Not recomputed
+            on birthdays — see learnings.md.
+        is_fully_active:
+          type: boolean
+          readOnly: true
+        is_staff:
+          type: boolean
+          readOnly: true
+          title: Staff status
+          description: Designates whether the user can log into this admin site.
+        is_superuser:
+          type: boolean
+          readOnly: true
+          title: Superuser status
+          description: Designates that this user has all permissions without explicitly
+            assigning them.
+        signup_code:
+          type: string
+          readOnly: true
+          description: Opaque code a student shares with a parent so the parent can
+            link to them. Generated automatically at signup.
+        teacher_profile:
+          allOf:
+          - $ref: '#/components/schemas/TeacherProfile'
+          readOnly: true
+        date_joined:
+          type: string
+          format: date-time
+          readOnly: true
+        date_joined_local:
+          type: string
+          description: date_joined rendered in the user's own timezone (stored as
+            UTC).
+          readOnly: true
+        avatar_url:
+          type: string
+          description: Direct URL or data URL to the user's profile headshot image.
     PaymentInitialize:
       type: object
       description: Payload to initiate a tuition payment.
@@ -12058,7 +12184,7 @@ components:
           readOnly: true
         status:
           allOf:
-          - $ref: '#/components/schemas/PlacementResultStatusEnum'
+          - $ref: '#/components/schemas/PlacementStatusEnum'
           readOnly: true
           description: |-
             Recomputed from reviewed_at on every save(); never set by a client.
@@ -12078,14 +12204,6 @@ components:
       - status
       - student
       - track
-    PlacementResultStatusEnum:
-      enum:
-      - pending
-      - reviewed
-      type: string
-      description: |-
-        * `pending` - Pending review
-        * `reviewed` - Reviewed
     PlacementReview:
       type: object
       description: |-
@@ -12100,6 +12218,14 @@ components:
           type: integer
       required:
       - recommended_level
+    PlacementStatusEnum:
+      enum:
+      - pending
+      - reviewed
+      type: string
+      description: |-
+        * `pending` - Pending review
+        * `reviewed` - Reviewed
     PlacementStudent:
       type: object
       description: The student as the review queue needs them — no signup_code, no
@@ -12241,6 +12367,27 @@ components:
       - id
       - message
       - title
+    PlatformContactInquiry:
+      type: object
+      description: Public contact inquiry submission payload.
+      properties:
+        name:
+          type: string
+          maxLength: 120
+        email:
+          type: string
+          format: email
+        institution:
+          type: string
+          default: ''
+          maxLength: 150
+        message:
+          type: string
+          maxLength: 4000
+      required:
+      - email
+      - message
+      - name
     PlatformOverview:
       type: object
       description: Executive KPI metrics for the platform creator.
@@ -12311,7 +12458,7 @@ components:
           readOnly: true
         tier:
           allOf:
-          - $ref: '#/components/schemas/Tier7c5Enum'
+          - $ref: '#/components/schemas/SubscriptionTierEnum'
           readOnly: true
           description: |-
             Subscription tier: starter, growth, professional, institutional.
@@ -12327,7 +12474,7 @@ components:
           description: Paystack Plan code for IqraLMS platform access (null for institutional).
         status:
           allOf:
-          - $ref: '#/components/schemas/Status767Enum'
+          - $ref: '#/components/schemas/SubscriptionStatusEnum'
           readOnly: true
           description: |-
             Current subscription lifecycle status.
@@ -12749,6 +12896,16 @@ components:
       - assessment_id
       - taught_at
       - teacher_summary
+    RecordingStatusEnum:
+      enum:
+      - ready
+      - processing
+      - purged
+      type: string
+      description: |-
+        * `ready` - Ready
+        * `processing` - Processing
+        * `purged` - Purged
     Register:
       type: object
       properties:
@@ -12863,14 +13020,6 @@ components:
       - total_marks
       - track_id
       - track_name
-    RestAuthDetail:
-      type: object
-      properties:
-        detail:
-          type: string
-          readOnly: true
-      required:
-      - detail
     RoleEnum:
       enum:
       - teacher
@@ -13596,20 +13745,6 @@ components:
         * `generated` - Generated, none finalized
         * `partly_finalized` - Partly finalized
         * `finalized` - Fully finalized
-    Status767Enum:
-      enum:
-      - pending
-      - active
-      - past_due
-      - not_renewing
-      - disabled
-      type: string
-      description: |-
-        * `pending` - Pending
-        * `active` - Active
-        * `past_due` - Past Due
-        * `not_renewing` - Not Renewing
-        * `disabled` - Disabled
     StudentAssignment:
       type: object
       properties:
@@ -13644,6 +13779,7 @@ components:
             Null = whole class/track.'
         assigned_student_name:
           type: string
+          nullable: true
           readOnly: true
         submission_type:
           allOf:
@@ -13686,7 +13822,9 @@ components:
           nullable: true
           readOnly: true
         created_by:
-          type: string
+          type: object
+          additionalProperties: {}
+          nullable: true
           readOnly: true
         created_at:
           type: string
@@ -13697,13 +13835,15 @@ components:
           format: date-time
           readOnly: true
         submissions_count:
-          type: string
+          type: integer
           readOnly: true
         pending_submissions_count:
-          type: string
+          type: integer
           readOnly: true
         my_submission:
-          type: string
+          allOf:
+          - $ref: '#/components/schemas/AssignmentSubmission'
+          nullable: true
           readOnly: true
         questions:
           type: array
@@ -14036,14 +14176,6 @@ components:
           nullable: true
       required:
       - user
-    StudentEnrollmentUpdateStatusEnum:
-      enum:
-      - active
-      - inactive
-      type: string
-      description: |-
-        * `active` - Active
-        * `inactive` - Inactive
     StudentLearningSpace:
       type: object
       properties:
@@ -14630,9 +14762,9 @@ components:
         action:
           $ref: '#/components/schemas/SubscriberSubscriptionManageActionEnum'
         tier:
-          $ref: '#/components/schemas/Tier7c5Enum'
+          $ref: '#/components/schemas/SubscriptionTierEnum'
         status:
-          $ref: '#/components/schemas/Status767Enum'
+          $ref: '#/components/schemas/SubscriptionStatusEnum'
         extension_days:
           type: integer
           maximum: 365
@@ -14668,6 +14800,32 @@ components:
       - access_code
       - authorization_url
       - reference
+    SubscriptionStatusEnum:
+      enum:
+      - pending
+      - active
+      - past_due
+      - not_renewing
+      - disabled
+      type: string
+      description: |-
+        * `pending` - Pending
+        * `active` - Active
+        * `past_due` - Past Due
+        * `not_renewing` - Not Renewing
+        * `disabled` - Disabled
+    SubscriptionTierEnum:
+      enum:
+      - starter
+      - growth
+      - professional
+      - institutional
+      type: string
+      description: |-
+        * `starter` - Starter
+        * `growth` - Growth
+        * `professional` - Professional
+        * `institutional` - Institutional
     SystemHealth:
       type: object
       description: System health metrics.
@@ -15101,18 +15259,6 @@ components:
       - assessed_sessions
       - overall_average
       - track
-    Tier7c5Enum:
-      enum:
-      - starter
-      - growth
-      - professional
-      - institutional
-      type: string
-      description: |-
-        * `starter` - Starter
-        * `growth` - Growth
-        * `professional` - Professional
-        * `institutional` - Institutional
     TierDisplay:
       type: object
       description: Public display representation of a platform subscription tier.
@@ -15157,15 +15303,6 @@ components:
           default: 30
       required:
       - start_time_utc
-    Token:
-      type: object
-      description: Serializer for Token model.
-      properties:
-        key:
-          type: string
-          maxLength: 40
-      required:
-      - key
     Track:
       type: object
       description: |-
@@ -15256,18 +15393,14 @@ components:
           readOnly: true
         username:
           type: string
+          readOnly: true
           description: Required. 150 characters or fewer. Letters, digits and @/./+/-/_
             only.
-          pattern: ^[\w.@+-]+$
-          maxLength: 150
         email:
+          type: string
+          format: email
+          readOnly: true
           title: Email address
-          oneOf:
-          - type: string
-            format: email
-            maxLength: 254
-          - type: string
-            maxLength: 0
         first_name:
           type: string
           maxLength: 150
@@ -15285,6 +15418,7 @@ components:
         date_of_birth:
           type: string
           format: date
+          readOnly: true
           nullable: true
         is_minor:
           type: boolean
@@ -15323,9 +15457,14 @@ components:
           description: date_joined rendered in the user's own timezone (stored as
             UTC).
           readOnly: true
+        avatar_url:
+          type: string
+          description: Direct URL or data URL to the user's profile headshot image.
       required:
       - date_joined
       - date_joined_local
+      - date_of_birth
+      - email
       - id
       - is_fully_active
       - is_minor

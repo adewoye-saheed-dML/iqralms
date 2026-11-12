@@ -85,49 +85,8 @@ class EmailProvider(BaseNotificationProvider):
             return DeliveryResult(
                 success=False,
                 error_code="SMTP_ERROR",
-                error_message=str(exc),
+                error_message="Email delivery failed.",
             )
-
-
-class WhatsAppProvider(BaseNotificationProvider):
-    """WhatsApp delivery adapter boundary (e.g. Meta Cloud API)."""
-
-    channel = DeliveryChannel.WHATSAPP
-    provider_name = "meta_whatsapp"
-
-    def send(
-        self, notification: Notification, delivery: NotificationDelivery
-    ) -> DeliveryResult:
-        phone_number = getattr(notification.recipient, "phone_number", None)
-        # Boundary: if recipient has no phone or adapter is in test mode
-        msg_id = f"wa_{uuid.uuid4().hex[:16]}"
-        return DeliveryResult(success=True, provider_message_id=msg_id)
-
-
-class TelegramProvider(BaseNotificationProvider):
-    """Telegram delivery adapter boundary."""
-
-    channel = DeliveryChannel.TELEGRAM
-    provider_name = "telegram_bot"
-
-    def send(
-        self, notification: Notification, delivery: NotificationDelivery
-    ) -> DeliveryResult:
-        msg_id = f"tg_{uuid.uuid4().hex[:16]}"
-        return DeliveryResult(success=True, provider_message_id=msg_id)
-
-
-class PushProvider(BaseNotificationProvider):
-    """Push notification adapter boundary (e.g. FCM)."""
-
-    channel = DeliveryChannel.PUSH
-    provider_name = "fcm_push"
-
-    def send(
-        self, notification: Notification, delivery: NotificationDelivery
-    ) -> DeliveryResult:
-        msg_id = f"push_{uuid.uuid4().hex[:16]}"
-        return DeliveryResult(success=True, provider_message_id=msg_id)
 
 
 class InAppProvider(BaseNotificationProvider):
@@ -145,31 +104,8 @@ class InAppProvider(BaseNotificationProvider):
         )
 
 
-class MockFailingProvider(BaseNotificationProvider):
-    """Test-only provider that always simulates provider outage."""
-
-    channel = DeliveryChannel.EMAIL
-    provider_name = "mock_failing"
-
-    def __init__(self, error_code="PROVIDER_UNAVAILABLE", error_message="Provider service down"):
-        self.error_code = error_code
-        self.error_message = error_message
-
-    def send(
-        self, notification: Notification, delivery: NotificationDelivery
-    ) -> DeliveryResult:
-        return DeliveryResult(
-            success=False,
-            error_code=self.error_code,
-            error_message=self.error_message,
-        )
-
-
 PROVIDER_REGISTRY = {
     DeliveryChannel.EMAIL: EmailProvider,
-    DeliveryChannel.WHATSAPP: WhatsAppProvider,
-    DeliveryChannel.TELEGRAM: TelegramProvider,
-    DeliveryChannel.PUSH: PushProvider,
     DeliveryChannel.IN_APP: InAppProvider,
 }
 

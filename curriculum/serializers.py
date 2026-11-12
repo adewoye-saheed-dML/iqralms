@@ -34,6 +34,7 @@ caller gets a readable 400, not where the invariant lives.
 import os
 
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.urls import NoReverseMatch, reverse
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
@@ -648,18 +649,17 @@ class LearningMaterialSerializer(serializers.ModelSerializer):
     def get_file_url(self, obj) -> str | None:
         if not obj.file:
             return None
-        from django.urls import reverse
         try:
             url = reverse(
                 "curriculum:academy-material-file",
                 kwargs={"organization_pk": obj.organization_id, "pk": obj.pk},
             )
-            request = self.context.get("request")
-            if request is not None:
-                return request.build_absolute_uri(url)
-            return url
-        except Exception:
+        except NoReverseMatch:
             return None
+        request = self.context.get("request")
+        if request is not None:
+            return request.build_absolute_uri(url)
+        return url
 
 
 class LearningMaterialCreateSerializer(AcademyScopedSerializer):
@@ -703,17 +703,47 @@ class LearningMaterialCreateSerializer(AcademyScopedSerializer):
     def validate_file(self, value):
         if not value:
             return value
-        if hasattr(value, "size") and value.size > self.MAX_FILE_BYTES:
-            raise serializers.ValidationError(
-                f"File size exceeds maximum permitted limit of {self.MAX_FILE_BYTES // (1024 * 1024)} MB."
-            )
-        name = getattr(value, "name", "")
-        if name:
-            ext = os.path.splitext(name)[1].lower()
-            if ext in self.DANGEROUS_EXTENSIONS or (ext and ext not in self.ALLOWED_EXTENSIONS):
+        size = getattr(value, "size", None)
+        if size is not None:
+            if size == 0:
+                raise serializers.ValidationError("Uploaded learning material file cannot be empty.")
+            if size > self.MAX_FILE_BYTES:
                 raise serializers.ValidationError(
-                    f"File extension '{ext}' is not permitted. Allowed formats include PDF, e-books, documents, audio, and images."
+                    f"File size exceeds maximum permitted limit of {self.MAX_FILE_BYTES // (1024 * 1024)} MB."
                 )
+        name = getattr(value, "name", "")
+        ext = os.path.splitext(name)[1].lower() if name else ""
+        if name:
+            if not ext or ext in self.DANGEROUS_EXTENSIONS or ext not in self.ALLOWED_EXTENSIONS:
+                raise serializers.ValidationError(
+                    f"File extension '{ext or '(none)'}' is not permitted. Allowed formats include PDF, e-books, documents, audio, and images."
+                )
+        if hasattr(value, "read") and hasattr(value, "seek"):
+            try:
+                head = value.read(512)
+                value.seek(0)
+            except (OSError, ValueError) as exc:
+                raise serializers.ValidationError("Uploaded file could not be read.") from exc
+            if isinstance(head, bytes):
+                if not head:
+                    raise serializers.ValidationError("Uploaded learning material file cannot be empty.")
+                head_lower = head.lstrip().lower()
+                if head_lower.startswith((b"<!doctype html", b"<html", b"<script", b"<svg", b"<?xml", b"<?php")):
+                    raise serializers.ValidationError(
+                        "HTML, SVG, XML, and script content are not permitted in learning materials."
+                    )
+                if head.startswith((b"MZ", b"\x7fELF", b"#!")):
+                    raise serializers.ValidationError(
+                        "Executable or script payloads are not permitted in learning materials."
+                    )
+                if ext == ".pdf" and not head.lstrip().startswith(b"%PDF-"):
+                    raise serializers.ValidationError("File content does not match a valid PDF header.")
+                if ext == ".png" and not head.startswith(b"\x89PNG\r\n\x1a\n"):
+                    raise serializers.ValidationError("File content does not match a valid PNG header.")
+                if ext in {".jpg", ".jpeg"} and not head.startswith(b"\xff\xd8\xff"):
+                    raise serializers.ValidationError("File content does not match a valid JPEG header.")
+                if ext == ".webp" and not (head.startswith(b"RIFF") and head[8:12] == b"WEBP"):
+                    raise serializers.ValidationError("File content does not match a valid WebP header.")
         return value
 
     def validate(self, attrs):

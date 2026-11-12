@@ -84,7 +84,10 @@ def placement_audio_path(instance, filename):
     mechanism, and it is not one now — the bucket is private and the key is
     reached only through a signed URL.
     """
-    return f"placements/{instance.student_id}/{filename}"
+    import os
+
+    safe_name = os.path.basename(filename or "sample.mp3") or "sample.mp3"
+    return f"placements/{instance.student_id}/{safe_name}"
 
 
 class Track(models.Model):

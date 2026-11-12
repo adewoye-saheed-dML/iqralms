@@ -376,5 +376,48 @@ class AssignmentAndSubmissionTests(APITestCase):
         error_keys = list(res.data.keys())
         self.assertTrue("assigned_student" in error_keys or "track" in error_keys)
 
+    def test_assignment_deadline_resubmission_and_upload_integrity(self):
+        from datetime import timedelta
+
+        past_assignment = StudentAssignment.objects.create(
+            organization=self.org,
+            track=self.track,
+            assigned_student=self.student,
+            created_by=self.teacher,
+            title="Past Due Homework",
+            submission_type=SubmissionType.WRITTEN_TEXT,
+            due_date=timezone.now() - timedelta(hours=1),
+            max_score=50,
+        )
+        self.client.force_authenticate(user=self.student)
+        late_url = f"/api/assessment/organizations/{self.org.id}/assignments/{past_assignment.id}/submit/"
+        res_late = self.client.post(late_url, {"written_response": "Late submission"}, format="json")
+        self.assertEqual(res_late.status_code, status.HTTP_400_BAD_REQUEST)
+
+        open_assignment = StudentAssignment.objects.create(
+            organization=self.org,
+            track=self.track,
+            assigned_student=self.student,
+            created_by=self.teacher,
+            title="Single Submit Homework",
+            submission_type=SubmissionType.WRITTEN_TEXT,
+            due_date=timezone.now() + timedelta(days=2),
+            max_score=50,
+        )
+        open_url = f"/api/assessment/organizations/{self.org.id}/assignments/{open_assignment.id}/submit/"
+        bad_attach = SimpleUploadedFile("payload.html", b"<script>alert(1)</script>", content_type="text/html")
+        res_bad_file = self.client.post(
+            open_url,
+            {"written_response": "With HTML", "attachment_file": bad_attach},
+            format="multipart",
+        )
+        self.assertEqual(res_bad_file.status_code, status.HTTP_400_BAD_REQUEST)
+
+        res_first = self.client.post(open_url, {"written_response": "First try"}, format="json")
+        self.assertEqual(res_first.status_code, status.HTTP_201_CREATED)
+
+        res_dup = self.client.post(open_url, {"written_response": "Second try"}, format="json")
+        self.assertEqual(res_dup.status_code, status.HTTP_400_BAD_REQUEST)
+
 
 

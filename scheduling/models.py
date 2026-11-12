@@ -361,17 +361,21 @@ class Availability(models.Model):
         else:
             create_kwargs["organization_id"] = organization
 
-        return [
-            cls.objects.create(
-                weekday=utc_weekday,
-                start_time_utc=start_utc,
-                end_time_utc=end_utc,
-                **create_kwargs,
-            )
-            for utc_weekday, start_utc, end_utc in local_window_to_utc(
-                weekday, start_local, end_local, tz_name, on_or_after
-            )
-        ]
+        with transaction.atomic():
+            created_windows = [
+                cls.objects.create(
+                    weekday=utc_weekday,
+                    start_time_utc=start_utc,
+                    end_time_utc=end_utc,
+                    **create_kwargs,
+                )
+                for utc_weekday, start_utc, end_utc in local_window_to_utc(
+                    weekday, start_local, end_local, tz_name, on_or_after
+                )
+            ]
+        for w in created_windows:
+            w._on_or_after = on_or_after
+        return created_windows
 
     def covers(self, weekday: int, start_time, end_time) -> bool:
         """Whether ``[start_time, end_time)`` on ``weekday`` sits inside this window."""
@@ -381,10 +385,11 @@ class Availability(models.Model):
             and end_time <= self.end_time_utc
         )
 
-    def local_window(self, tz_name):
+    def local_window(self, tz_name, on_or_after=None):
         """This window as ``(weekday, start, end)`` in ``tz_name``, for display."""
-        weekday, start = utc_time_to_local(self.weekday, self.start_time_utc, tz_name)
-        _, end = utc_time_to_local(self.weekday, self.end_time_utc, tz_name)
+        ref_date = on_or_after if on_or_after is not None else getattr(self, "_on_or_after", None)
+        weekday, start = utc_time_to_local(self.weekday, self.start_time_utc, tz_name, ref_date)
+        _, end = utc_time_to_local(self.weekday, self.end_time_utc, tz_name, ref_date)
         return (weekday, start, end)
 
     def _is_active_here(self, user) -> bool:
@@ -537,18 +542,19 @@ class StudentAvailability(models.Model):
         org_id = getattr(organization, "pk", organization)
 
         rows = []
-        for utc_weekday, start_utc, end_utc in local_window_to_utc(
-            weekday, start_local, end_local, tz_name, on_or_after
-        ):
-            instance = cls.objects.create(
-                organization_id=org_id,
-                student=student,
-                created_by=created_by,
-                weekday=utc_weekday,
-                start_time_utc=start_utc,
-                end_time_utc=end_utc,
-            )
-            rows.append(instance)
+        with transaction.atomic():
+            for utc_weekday, start_utc, end_utc in local_window_to_utc(
+                weekday, start_local, end_local, tz_name, on_or_after
+            ):
+                instance = cls.objects.create(
+                    organization_id=org_id,
+                    student=student,
+                    created_by=created_by,
+                    weekday=utc_weekday,
+                    start_time_utc=start_utc,
+                    end_time_utc=end_utc,
+                )
+                rows.append(instance)
         return rows
 
     def __str__(self):
@@ -810,18 +816,22 @@ class Cohort(models.Model):
 
     def remove_student(self, student, cancelled_by=None, reason=""):
         """Remove a student from this cohort and cancel their associated booking."""
-        if self.students.filter(pk=student.pk).exists():
-            self.students.remove(student)
         from scheduling.models import BookingStatus
-        for b in self.seat_bookings.filter(student=student, status=BookingStatus.SCHEDULED):
-            b.cancel()
+
+        with transaction.atomic():
+            if self.students.filter(pk=student.pk).exists():
+                self.students.remove(student)
+            for b in self.seat_bookings.filter(student=student, status=BookingStatus.SCHEDULED):
+                b.cancel()
         return self
 
     def cancel(self, cancelled_by=None, reason=""):
         """Cancel this cohort and all active seat bookings."""
         from scheduling.models import BookingStatus
-        for b in self.seat_bookings.filter(status=BookingStatus.SCHEDULED):
-            b.cancel()
+
+        with transaction.atomic():
+            for b in self.seat_bookings.filter(status=BookingStatus.SCHEDULED):
+                b.cancel()
         return self
 
     # --- Validation ---------------------------------------------------------
@@ -1310,8 +1320,13 @@ class Booking(models.Model):
                 platform_config = None
                 try:
                     platform_config = PlatformSystemConfig.get_current()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        "Failed to load PlatformSystemConfig for booking %s: %s",
+                        self.pk,
+                        exc,
+                    )
 
                 jitsi_domain = (
                     (platform_config.jitsi_domain if platform_config else None)

@@ -17,6 +17,7 @@ from django.urls import path
 from .views import (
     MyOrganizationListView,
     MyStudentEnrollmentListView,
+    OrganizationBrandingView,
     OrganizationCreateView,
     OrganizationDetailView,
     OrganizationMembershipDetailView,
@@ -37,6 +38,7 @@ urlpatterns = [
     path("", OrganizationCreateView.as_view(), name="organization-create"),
     path("mine/", MyOrganizationListView.as_view(), name="organization-mine"),
     path("<int:pk>/", OrganizationDetailView.as_view(), name="organization-detail"),
+    path("<int:pk>/branding/", OrganizationBrandingView.as_view(), name="organization-branding"),
     path(
         "<int:organization_pk>/memberships/",
         OrganizationMembershipListView.as_view(),

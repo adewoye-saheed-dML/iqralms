@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 from dataclasses import dataclass
 from django.conf import settings
 
@@ -14,10 +15,11 @@ class MeetingProvider:
 
 class JitsiProvider(MeetingProvider):
     def create_meeting(self, identity: str, **kwargs) -> MeetingResult:
-        # Jitsi room names exist just by making the URL
-        # We hash the identity to make it idempotent and stable for the same session.
+        # Derive room names via HMAC-SHA256 keyed by SECRET_KEY so they remain
+        # deterministic for a given booking identity yet unguessable externally.
         jitsi_domain = kwargs.get("jitsi_domain") or getattr(settings, "JITSI_DOMAIN", "meet.jit.si")
-        hash_hex = hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16]
+        secret = (getattr(settings, "SECRET_KEY", None) or "iqralms-jitsi-fallback").encode("utf-8")
+        hash_hex = hmac.new(secret, identity.encode("utf-8"), hashlib.sha256).hexdigest()[:24]
         room_name = f"quranacademy-{hash_hex}"
         join_url = f"https://{jitsi_domain}/{room_name}"
         return MeetingResult(

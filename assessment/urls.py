@@ -37,6 +37,7 @@ from .views import (
     TeachingProgressView,
     SessionalExamListCreateView,
     SessionalExamDetailView,
+    SessionalExamQuestionDetailManageView,
     SessionalExamQuestionManageView,
     SessionalExamSubmissionsListView,
     SessionalExamTakeSubmitView,
@@ -209,7 +210,7 @@ urlpatterns = [
     ),
     path(
         f"{ACADEMY}sessional-exams/<int:pk>/questions/<int:question_pk>/",
-        SessionalExamQuestionManageView.as_view(),
+        SessionalExamQuestionDetailManageView.as_view(),
         name="sessional-exam-question-detail",
     ),
     path(

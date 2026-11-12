@@ -126,3 +126,24 @@ class GoogleAppsScriptEmailBackendTests(SimpleTestCase):
                 fail_silently=False,
             )
             self.assertEqual(res, 1)
+
+    @patch("requests.post")
+    def test_blocks_ssrf_and_non_https_relay_urls(self, mock_post):
+        msg = EmailMessage("Test", "Body", "from@example.com", ["to@example.com"])
+        unsafe_urls = [
+            "http://script.google.com/macros/s/test/exec",
+            "https://localhost/relay",
+            "https://127.0.0.1/relay",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.5/internal",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "file:///etc/passwd",
+        ]
+        for bad_url in unsafe_urls:
+            with self.subTest(url=bad_url):
+                backend = GoogleAppsScriptEmailBackend(
+                    relay_url=bad_url, fail_silently=False
+                )
+                with self.assertRaises(ValueError):
+                    backend.send_messages([msg])
+        mock_post.assert_not_called()

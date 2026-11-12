@@ -1,7 +1,9 @@
 """Tests for Platform Creator / Super Admin Command Center (Phase 9/Creator Dashboard)."""
 
 from datetime import timedelta
+from unittest.mock import patch
 from django.core import mail
+from django.core.cache import cache
 from django.test import TestCase
 from django.utils import timezone as dj_timezone
 from rest_framework import status
@@ -206,7 +208,7 @@ class PlatformAdminTests(TestCase):
         sent_email = mail.outbox[0]
         self.assertIn("owner@academy.com", sent_email.to)
         self.assertIn("Iqra LMS", sent_email.subject)
-        self.assertIn("Academy Setup & Custom Branding", sent_email.body)
+        self.assertIn("Academy Setup &amp; Custom Branding", sent_email.body)
 
         # Verify database records
         self.sub1.refresh_from_db()
@@ -334,3 +336,79 @@ class PlatformAdminTests(TestCase):
         subs = {s["slug"]: s for s in resp_subscribers.json()}
         self.assertEqual(subs["al-noor"]["active_students_count"], 1)
         self.assertEqual(subs["al-hikmah"]["active_students_count"], 1)
+
+    @patch("billing.platform_admin_views.send_mail", side_effect=RuntimeError("SMTP down"))
+    def test_onboarding_email_failure_returns_503_and_does_not_record_dispatch(self, _mock_mail):
+        self.client.force_authenticate(user=self.superadmin)
+        resp = self.client.post(
+            "/api/platform-admin/send-onboarding-email/",
+            {"organization_id": self.org1.pk, "include_all_videos": True},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertEqual(SubscriberOnboardingDispatch.objects.filter(organization=self.org1).count(), 0)
+        self.sub1.refresh_from_db()
+        self.assertIsNone(self.sub1.onboarding_email_sent_at)
+
+    def test_activities_rejects_non_integer_limit(self):
+        self.client.force_authenticate(user=self.superadmin)
+        resp = self.client.get("/api/platform-admin/activities/?limit=abc")
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    def test_contact_inquiry_rejects_newlines_and_throttles(self):
+        cache.clear()
+        bad_resp = self.client.post(
+            "/api/contact/",
+            {
+                "name": "Malicious\r\nBcc: victim@example.com",
+                "email": "attacker@example.com",
+                "institution": "Test",
+                "message": "Hello",
+            },
+            format="json",
+        )
+        self.assertEqual(bad_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        cache.clear()
+        for _ in range(5):
+            ok_resp = self.client.post(
+                "/api/contact/",
+                {
+                    "name": "Prospective Dean",
+                    "email": "dean@madrasa.org",
+                    "institution": "Madrasa",
+                    "message": "Interested in onboarding.",
+                },
+                format="json",
+            )
+            self.assertEqual(ok_resp.status_code, status.HTTP_201_CREATED)
+
+        throttled = self.client.post(
+            "/api/contact/",
+            {
+                "name": "Prospective Dean",
+                "email": "dean@madrasa.org",
+                "institution": "Madrasa",
+                "message": "Sixth attempt.",
+            },
+            format="json",
+        )
+        self.assertEqual(throttled.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        cache.clear()
+
+    @patch("billing.platform_admin_views.send_mail", side_effect=RuntimeError("SMTP unavailable"))
+    def test_contact_inquiry_returns_503_on_mail_failure(self, _mock_mail):
+        cache.clear()
+        resp = self.client.post(
+            "/api/contact/",
+            {
+                "name": "Prospective Dean",
+                "email": "dean@madrasa.org",
+                "institution": "Madrasa",
+                "message": "Interested in onboarding.",
+            },
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        cache.clear()
+

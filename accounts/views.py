@@ -48,8 +48,17 @@ Nothing in this module touches curriculum, scheduling, pricing, assessment or
 payouts.
 """
 
+import logging
+
+from dj_rest_auth.views import (
+    LoginView,
+    LogoutView,
+    PasswordResetConfirmView,
+    PasswordResetView,
+)
+from django.contrib.auth import logout as django_logout
 from drf_spectacular.utils import OpenApiResponse, extend_schema
-from rest_framework import generics, status
+from rest_framework import generics, serializers, status
 from rest_framework.exceptions import NotFound, PermissionDenied
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -76,9 +85,50 @@ from .serializers import (
 )
 from .tenancy import children_in_organization
 
+logger = logging.getLogger(__name__)
+
 #: Returned to a minor student who has no parent linked yet.
 STATUS_PENDING_PARENT_LINK = "pending_parent_link"
 STATUS_ACTIVE = "active"
+
+
+class CustomLoginView(LoginView):
+    """POST /api/auth/login/ with dedicated rate-limit scope."""
+
+    throttle_scope = "auth_login"
+
+
+class CustomLogoutView(LogoutView):
+    """POST /api/auth/logout/ requiring auth and revoking the user's API token."""
+
+    permission_classes = [IsAuthenticated]
+    serializer_class = None
+
+    def get(self, request, *args, **kwargs):
+        return Response(status=status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    def logout(self, request):
+        if isinstance(request.auth, Token):
+            Token.objects.filter(pk=request.auth.pk).delete()
+        else:
+            Token.objects.filter(user=request.user).delete()
+        django_logout(request)
+        return Response(
+            {"detail": "Successfully logged out."},
+            status=status.HTTP_200_OK,
+        )
+
+
+class CustomPasswordResetView(PasswordResetView):
+    """POST /api/auth/password/reset/ with strict rate-limit scope."""
+
+    throttle_scope = "auth_password_reset"
+
+
+class CustomPasswordResetConfirmView(PasswordResetConfirmView):
+    """POST /api/auth/password/reset/confirm/ with dedicated rate-limit scope."""
+
+    throttle_scope = "auth_password_reset_confirm"
 
 
 class RegisterView(generics.CreateAPIView):
@@ -90,6 +140,7 @@ class RegisterView(generics.CreateAPIView):
 
     serializer_class = RegisterSerializer
     permission_classes = [AllowAny]
+    throttle_scope = "auth_register"
 
     @extend_schema(
         responses={
@@ -160,6 +211,7 @@ class AvatarUploadView(APIView):
 
     permission_classes = [IsAuthenticated]
     parser_classes = [MultiPartParser, FormParser, JSONParser]
+    serializer_class = UserSerializer
 
     def post(self, request, *args, **kwargs):
         # 1. Direct file upload
@@ -178,44 +230,50 @@ class AvatarUploadView(APIView):
             try:
                 import base64
                 import io
-                from PIL import Image, ImageOps
+                from PIL import Image, ImageOps, UnidentifiedImageError
 
-                img = Image.open(file)
-                img = ImageOps.exif_transpose(img)
-                if img.mode not in ("RGB", "RGBA"):
-                    img = img.convert("RGBA" if "A" in img.mode else "RGB")
+                with Image.open(file) as probe:
+                    if probe.width * probe.height > 25_000_000:
+                        raise ValueError("Image dimensions exceed maximum permitted size.")
+                    probe.verify()
 
-                # Crop and resize to clean square 300x300 headshot
-                square = ImageOps.fit(img, (300, 300), method=Image.Resampling.LANCZOS)
-                buffer = io.BytesIO()
-                # Save as WebP for optimal compression and fast rendering
-                square.save(buffer, format="WEBP", quality=85, method=4)
-                raw_bytes = buffer.getvalue()
+                file.seek(0)
+                with Image.open(file) as img:
+                    img = ImageOps.exif_transpose(img)
+                    if img.mode not in ("RGB", "RGBA"):
+                        img = img.convert("RGBA" if "A" in img.mode else "RGB")
+
+                    square = ImageOps.fit(img, (300, 300), method=Image.Resampling.LANCZOS)
+                    buffer = io.BytesIO()
+                    square.save(buffer, format="WEBP", quality=85, method=4)
+                    raw_bytes = buffer.getvalue()
                 b64_data = base64.b64encode(raw_bytes).decode("utf-8")
                 avatar_url = f"data:image/webp;base64,{b64_data}"
-            except Exception as exc:
+            except (
+                UnidentifiedImageError,
+                Image.DecompressionBombError,
+                OSError,
+                ValueError,
+            ) as exc:
+                logger.info("Rejected invalid avatar upload for user %s: %s", request.user.pk, exc)
                 return Response(
-                    {"detail": f"Invalid image file: {str(exc)}"},
+                    {"detail": "Invalid or unsupported image file."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
         else:
             # 2. JSON avatar_url payload
-            avatar_url = request.data.get("avatar_url") or request.data.get("avatar") or ""
-            if not avatar_url or not isinstance(avatar_url, str):
+            raw_avatar_url = request.data.get("avatar_url") or request.data.get("avatar") or ""
+            if not raw_avatar_url or not isinstance(raw_avatar_url, str):
                 return Response(
                     {"detail": "No image file or avatar_url provided."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            avatar_url = avatar_url.strip()
-            lower = avatar_url.lower()
-            if not (
-                lower.startswith("data:image/")
-                or lower.startswith("http://")
-                or lower.startswith("https://")
-                or lower.startswith("/")
-            ):
+            try:
+                avatar_url = UserSerializer().validate_avatar_url(raw_avatar_url)
+            except serializers.ValidationError as exc:
+                detail = exc.detail[0] if isinstance(exc.detail, list) and exc.detail else str(exc.detail)
                 return Response(
-                    {"detail": "Invalid avatar URL format. Must be an http/https URL or image data URI."},
+                    {"detail": str(detail)},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
@@ -351,13 +409,36 @@ class TeacherConfigurationScopedMixin(OrganizationScopedMixin):
     def get_queryset(self):
         return OrganizationTeacherConfiguration.objects.filter(
             membership__organization_id=self.organization_id
-        ).select_related("membership__user", "membership__organization")
+        ).select_related(
+            "membership__user",
+            "membership__user__teacher_profile",
+            "membership__organization",
+        )
 
     def get_serializer_context(self):
         context = super().get_serializer_context()
         # The tenant, from the URL and the caller's verified membership — never
         # from input.
         context["organization"] = self.organization
+        from scheduling.models import Availability
+
+        hours_map: dict[int, float] = {}
+        windows = Availability.objects.filter(
+            organization_id=self.organization_id
+        ).only("teacher_id", "start_time_utc", "end_time_utc")
+        minutes_by_teacher: dict[int, int] = {}
+        for w in windows:
+            if w.start_time_utc and w.end_time_utc:
+                sh, sm = w.start_time_utc.hour, w.start_time_utc.minute
+                eh, em = w.end_time_utc.hour, w.end_time_utc.minute
+                diff = (eh * 60 + em) - (sh * 60 + sm)
+                if diff > 0:
+                    minutes_by_teacher[w.teacher_id] = (
+                        minutes_by_teacher.get(w.teacher_id, 0) + diff
+                    )
+        for tid, mins in minutes_by_teacher.items():
+            hours_map[tid] = round(mins / 60, 1)
+        context["declared_weekly_hours_map"] = hours_map
         return context
 
 
@@ -395,20 +476,6 @@ class OrganizationTeacherConfigurationListCreateView(
         }
     )
     def get(self, request, *args, **kwargs):
-        from organizations.models import OrganizationMembership, OrganizationRole
-        teacher_members = OrganizationMembership.objects.filter(
-            organization=self.organization,
-            role=OrganizationRole.TEACHER,
-            status="active"
-        )
-        for m in teacher_members:
-            if not OrganizationTeacherConfiguration.objects.filter(membership=m).exists():
-                OrganizationTeacherConfiguration.objects.create(
-                    membership=m,
-                    approved=True,
-                    max_weekly_hours=20,
-                    hourly_payout_rate=15.00
-                )
         return super().get(request, *args, **kwargs)
 
 
@@ -519,13 +586,26 @@ class MyOrganizationTeacherConfigurationView(
         if not user.is_teacher and getattr(membership, "role", "") != "teacher":
             raise PermissionDenied("Only teachers can access their teaching configuration.")
 
-        config = OrganizationTeacherConfiguration.objects.filter(membership=membership).first()
+        config = (
+            OrganizationTeacherConfiguration.objects.select_related(
+                "membership__user",
+                "membership__user__teacher_profile",
+                "membership__organization",
+            )
+            .filter(membership=membership)
+            .first()
+        )
         if not config:
+            if not user.is_teacher:
+                raise PermissionDenied("Only accounts with a teacher role can hold a teaching configuration.")
+            profile = getattr(user, "teacher_profile", None)
+            default_hours = getattr(profile, "max_weekly_hours", 20) or 20
+            default_rate = getattr(profile, "hourly_payout_rate", None)
             config = OrganizationTeacherConfiguration.objects.create(
                 membership=membership,
-                approved=True,
-                max_weekly_hours=20,
-                hourly_payout_rate=15.00,
+                approved=False,
+                max_weekly_hours=default_hours,
+                hourly_payout_rate=default_rate,
             )
         return config
 
@@ -553,18 +633,21 @@ class MyOrganizationTeacherConfigurationView(
         },
     )
     def patch(self, request, *args, **kwargs):
+        from django.db import transaction
+
         configuration = self.get_object()
         serializer = self.get_serializer(configuration, data=request.data, partial=True)
         serializer.is_valid(raise_exception=True)
-        configuration = serializer.save()
+        with transaction.atomic():
+            configuration = serializer.save()
 
-        # Sync to teacher profile if present
-        profile = getattr(configuration.membership.user, "teacher_profile", None)
-        if profile:
-            for field in ("bank_code", "bank_name", "account_number", "account_name"):
-                if field in serializer.validated_data:
-                    setattr(profile, field, serializer.validated_data[field])
-            profile.save()
+            # Sync to teacher profile if present
+            profile = getattr(configuration.membership.user, "teacher_profile", None)
+            if profile:
+                for field in ("bank_code", "bank_name", "account_number", "account_name"):
+                    if field in serializer.validated_data:
+                        setattr(profile, field, serializer.validated_data[field])
+                profile.save()
 
         body = OrganizationTeacherConfigurationSerializer(
             configuration, context=self.get_serializer_context()

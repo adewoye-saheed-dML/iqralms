@@ -13,9 +13,12 @@ Nothing here changes routing, a booking's status, or a placement's
 nothing else — CLAUDE.md's Phase 7 boundary, and the tests assert it.
 """
 
-import os
 from decimal import Decimal
+import json
+import os
+import re
 
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.http import FileResponse, Http404, HttpResponse
@@ -34,6 +37,7 @@ from rest_framework.views import APIView
 from accounts.models import ParentLink, Role, User
 from accounts.tenancy import children_in_organization
 from curriculum.models import Track
+from curriculum.validators import validate_placement_audio
 from curriculum.views import QueryParamTokenAuthentication
 from organizations.models import OrganizationRole
 from organizations.permissions import (
@@ -97,6 +101,7 @@ from .serializers import (
     SessionalExamGradeSubmissionSerializer,
     SessionalExamReviewSerializer,
     SessionalReportCardSerializer,
+    as_drf_error,
 )
 
 #: One query for an assessment plus everything the read serializers touch.
@@ -1003,20 +1008,6 @@ class ChildSnapshotListView(FamilySnapshotListView):
             403: OpenApiResponse(description="Not a parent of that student."),
         },
     )
-    @extend_schema(
-        parameters=[
-            OpenApiParameter(
-                name="student_id", type=int, location=OpenApiParameter.QUERY, required=True
-            ),
-            OpenApiParameter(
-                name="track_id", type=int, location=OpenApiParameter.QUERY, required=False
-            ),
-        ],
-        responses={
-            200: OpenApiResponse(response=FamilyProgressSnapshotSerializer(many=True)),
-            403: OpenApiResponse(description="Not a parent of that student."),
-        },
-    )
     def get(self, request, *args, **kwargs):
         return super().get(request, *args, **kwargs)
 
@@ -1055,10 +1046,16 @@ class AssignmentListCreateView(AcademyScopedView, generics.ListCreateAPIView):
             qs = qs.filter(Q(assigned_student_id=student_id) | Q(assigned_student__isnull=True))
 
         # Role-based scoping
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
-        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
-        is_student = user.role == Role.STUDENT
-        is_parent = user.role == Role.PARENT
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
+        is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
+        is_student = user.role == Role.STUDENT and not is_manager and not is_teacher
+        is_parent = user.role == Role.PARENT and not is_manager and not is_teacher
 
         if is_manager:
             return qs
@@ -1081,13 +1078,19 @@ class AssignmentListCreateView(AcademyScopedView, generics.ListCreateAPIView):
         elif is_parent:
             children = children_in_organization(parent=user, organization=org)
             return qs.filter(Q(assigned_student__in=children) | Q(assigned_student__isnull=True))
-        return qs
+        return qs.none()
 
     def perform_create(self, serializer):
         membership = self.caller_membership
         user = self.request.user
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
-        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
+        is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
         if not (is_manager or is_teacher):
             raise PermissionDenied("Only teachers and academy managers can create assignments.")
         serializer.save()
@@ -1124,24 +1127,34 @@ class AssignmentDetailView(AcademyScopedView, generics.RetrieveUpdateDestroyAPIV
         obj = super().get_object()
         user = self.request.user
         membership = self.caller_membership
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
-        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
-        is_student = user.role == Role.STUDENT
-        is_parent = user.role == Role.PARENT
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
+        is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
+        is_student = user.role == Role.STUDENT and not is_manager and not is_teacher
+        is_parent = user.role == Role.PARENT and not is_manager and not is_teacher
 
+        if is_manager:
+            return obj
         if is_student:
             if obj.assigned_student and obj.assigned_student_id != user.id:
                 raise PermissionDenied("You do not have permission to view this assignment.")
         elif is_parent:
             if obj.assigned_student:
-                if not ParentLink.objects.filter(parent=user, student=obj.assigned_student).exists():
+                if not children_in_organization(parent=user, organization=self.organization).filter(pk=obj.assigned_student_id).exists():
                     raise PermissionDenied("You do not have permission to view this assignment.")
-        elif is_teacher and not is_manager:
+        elif is_teacher:
             if obj.assigned_student and obj.created_by_id != user.id:
                 from .services import teacher_is_attached_to_student
 
                 if not teacher_is_attached_to_student(user, obj.assigned_student, self.organization, track=obj.track):
                     raise PermissionDenied("You do not offer this subject to this student.")
+        else:
+            raise PermissionDenied("You do not have permission to view this assignment.")
         return obj
 
     def perform_update(self, serializer):
@@ -1202,6 +1215,9 @@ class AssignmentSubmissionCreateView(AcademyScopedView, generics.CreateAPIView):
         if assignment.assigned_student_id and assignment.assigned_student_id != user.id:
             raise PermissionDenied("This assignment is assigned to another student.")
 
+        if assignment.due_date and dj_timezone.now() > assignment.due_date:
+            raise ValidationError({"detail": "The submission deadline for this assignment has passed."})
+
         data = request.data
         raw_answers = None
         if hasattr(data, "get"):
@@ -1211,60 +1227,74 @@ class AssignmentSubmissionCreateView(AcademyScopedView, generics.CreateAPIView):
 
         if isinstance(raw_answers, str):
             try:
-                import json
-
                 raw_answers = json.loads(raw_answers)
-            except Exception:
-                raw_answers = None
-
-        existing = AssignmentSubmission.objects.filter(
-            assignment=assignment, student=user
-        ).first()
+            except json.JSONDecodeError as exc:
+                raise ValidationError({"answers": ["Invalid JSON payload for answers."]}) from exc
 
         has_question_answers = isinstance(raw_answers, list) and len(raw_answers) > 0
         if has_question_answers:
-            if existing:
-                if existing.status == SubmissionStatus.GRADED:
-                    raise ValidationError({"detail": "This assignment has already been graded."})
-                existing.status = SubmissionStatus.SUBMITTED
-                existing.save(update_fields=["status"])
-                submission = existing
-            else:
-                submission = AssignmentSubmission.objects.create(
-                    assignment=assignment,
-                    student=user,
-                    status=SubmissionStatus.SUBMITTED,
+            with transaction.atomic():
+                existing = (
+                    AssignmentSubmission.objects.select_for_update()
+                    .filter(assignment=assignment, student=user)
+                    .first()
                 )
+                if existing:
+                    if existing.status in [SubmissionStatus.SUBMITTED, SubmissionStatus.GRADED]:
+                        raise ValidationError({"detail": "You have already submitted this assignment."})
+                    existing.status = SubmissionStatus.SUBMITTED
+                    existing.submitted_at = dj_timezone.now()
+                    existing.save(update_fields=["status", "submitted_at"])
+                    submission = existing
+                else:
+                    try:
+                        submission = AssignmentSubmission.objects.create(
+                            assignment=assignment,
+                            student=user,
+                            status=SubmissionStatus.SUBMITTED,
+                        )
+                    except DjangoValidationError as exc:
+                        raise as_drf_error(exc) from exc
 
-            for item in raw_answers:
-                q_id = item.get("question_id")
-                q = assignment.questions.filter(id=q_id).first()
-                if not q:
-                    continue
-                w_resp = item.get("written_response", "")
-                sel_opt = item.get("selected_option", "")
-                audio_file = request.FILES.get(f"audio_question_{q.id}")
+                for item in raw_answers:
+                    if not isinstance(item, dict):
+                        raise ValidationError({"answers": ["Each answer must be an object."]})
+                    q_id = item.get("question_id")
+                    q = assignment.questions.filter(id=q_id).first()
+                    if not q:
+                        raise ValidationError({"answers": [f"Question {q_id} does not belong to this assignment."]})
+                    w_resp = item.get("written_response", "")
+                    sel_opt = item.get("selected_option", "")
+                    audio_file = request.FILES.get(f"audio_question_{q.id}")
+                    if audio_file:
+                        try:
+                            validate_placement_audio(audio_file)
+                        except DjangoValidationError as exc:
+                            raise as_drf_error(exc) from exc
 
-                q_ans, _ = AssignmentQuestionAnswer.objects.get_or_create(
-                    submission=submission,
-                    question=q,
-                )
-                q_ans.written_response = w_resp
-                q_ans.selected_option = sel_opt
-                if audio_file:
-                    q_ans.audio_recording = audio_file
+                    q_ans, _ = AssignmentQuestionAnswer.objects.get_or_create(
+                        submission=submission,
+                        question=q,
+                    )
+                    q_ans.written_response = w_resp
+                    q_ans.selected_option = sel_opt
+                    if audio_file:
+                        q_ans.audio_recording = audio_file
 
-                if q.question_type == QuestionType.OBJECTIVE and q.correct_answer:
-                    if sel_opt and sel_opt.strip().upper() == q.correct_answer.strip().upper():
-                        q_ans.marks_awarded = q.marks_allotted
-                    else:
-                        q_ans.marks_awarded = Decimal("0.00")
+                    if q.question_type == QuestionType.OBJECTIVE and q.correct_answer:
+                        if sel_opt and sel_opt.strip().upper() == q.correct_answer.strip().upper():
+                            q_ans.marks_awarded = q.marks_allotted
+                        else:
+                            q_ans.marks_awarded = Decimal("0.00")
 
-                q_ans.save()
+                    try:
+                        q_ans.save()
+                    except DjangoValidationError as exc:
+                        raise as_drf_error(exc) from exc
 
-            all_objective = all(q.question_type == QuestionType.OBJECTIVE for q in assignment.questions.all())
-            if all_objective and assignment.questions.exists():
-                submission.calculate_results()
+                all_objective = all(q.question_type == QuestionType.OBJECTIVE for q in assignment.questions.all())
+                if all_objective and assignment.questions.exists():
+                    submission.calculate_results()
 
             output_serializer = AssignmentSubmissionSerializer(
                 submission, context=self.get_serializer_context()
@@ -1278,27 +1308,40 @@ class AssignmentSubmissionCreateView(AcademyScopedView, generics.CreateAPIView):
         text = serializer.validated_data.get("written_response", "")
         attachment = serializer.validated_data.get("attachment_file")
 
-        if existing:
-            if existing.status == SubmissionStatus.GRADED:
-                raise ValidationError({"detail": "This assignment has already been graded."})
-            if audio:
-                existing.audio_recording = audio
-            if text:
-                existing.written_response = text
-            if attachment:
-                existing.attachment_file = attachment
-            existing.status = SubmissionStatus.SUBMITTED
-            existing.save()
-            submission = existing
-        else:
-            submission = AssignmentSubmission.objects.create(
-                assignment=assignment,
-                student=user,
-                audio_recording=audio,
-                written_response=text,
-                attachment_file=attachment,
-                status=SubmissionStatus.SUBMITTED,
+        with transaction.atomic():
+            existing = (
+                AssignmentSubmission.objects.select_for_update()
+                .filter(assignment=assignment, student=user)
+                .first()
             )
+            if existing:
+                if existing.status in [SubmissionStatus.SUBMITTED, SubmissionStatus.GRADED]:
+                    raise ValidationError({"detail": "You have already submitted this assignment."})
+                if audio:
+                    existing.audio_recording = audio
+                if text:
+                    existing.written_response = text
+                if attachment:
+                    existing.attachment_file = attachment
+                existing.status = SubmissionStatus.SUBMITTED
+                existing.submitted_at = dj_timezone.now()
+                try:
+                    existing.save()
+                except DjangoValidationError as exc:
+                    raise as_drf_error(exc) from exc
+                submission = existing
+            else:
+                try:
+                    submission = AssignmentSubmission.objects.create(
+                        assignment=assignment,
+                        student=user,
+                        audio_recording=audio,
+                        written_response=text,
+                        attachment_file=attachment,
+                        status=SubmissionStatus.SUBMITTED,
+                    )
+                except DjangoValidationError as exc:
+                    raise as_drf_error(exc) from exc
 
         output_serializer = AssignmentSubmissionSerializer(
             submission, context=self.get_serializer_context()
@@ -1315,8 +1358,14 @@ class SubmissionGradeView(AcademyScopedView, generics.GenericAPIView):
     def post(self, request, pk, *args, **kwargs):
         membership = self.caller_membership
         user = request.user
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
-        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
+        is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
         if not (is_manager or is_teacher):
             raise PermissionDenied("Only teachers and managers can grade student submissions.")
 
@@ -1340,24 +1389,48 @@ class SubmissionGradeView(AcademyScopedView, generics.GenericAPIView):
 
         question_grades = serializer.validated_data.get("question_grades", [])
         if question_grades:
-            for item in question_grades:
-                q_id = item.get("question_id")
-                ans = submission.question_answers.filter(question_id=q_id).first()
-                if ans:
+            with transaction.atomic():
+                locked_submission = (
+                    AssignmentSubmission.objects.select_for_update()
+                    .select_related("assignment", "student")
+                    .get(pk=submission.pk)
+                )
+                for item in question_grades:
+                    q_id = int(item["question_id"])
+                    question = locked_submission.assignment.questions.filter(pk=q_id).first()
+                    if not question:
+                        raise ValidationError({"question_grades": [f"Question {q_id} does not belong to this assignment."]})
+                    ans, _ = AssignmentQuestionAnswer.objects.get_or_create(
+                        submission=locked_submission,
+                        question=question,
+                    )
                     if "marks_awarded" in item and item["marks_awarded"] is not None:
-                        ans.marks_awarded = Decimal(str(item["marks_awarded"]))
+                        marks = Decimal(str(item["marks_awarded"]))
+                        if marks < Decimal("0.00") or marks > question.marks_allotted:
+                            raise ValidationError({
+                                "question_grades": [
+                                    f"Marks awarded ({marks}) for Question {question.question_number} must be between 0 and {question.marks_allotted}."
+                                ]
+                            })
+                        ans.marks_awarded = marks
                     if "teacher_comment" in item:
                         ans.teacher_comment = item["teacher_comment"]
-                    ans.save()
-            submission.calculate_results()
-            feedback = serializer.validated_data.get("teacher_feedback", "")
-            if feedback:
-                submission.teacher_feedback = feedback
-            submission.graded_by = user
-            submission.graded_at = dj_timezone.now()
-            submission.save()
+                    try:
+                        ans.save()
+                    except DjangoValidationError as exc:
+                        raise as_drf_error(exc) from exc
+                try:
+                    locked_submission.calculate_results()
+                    feedback = serializer.validated_data.get("teacher_feedback", "")
+                    if feedback:
+                        locked_submission.teacher_feedback = feedback
+                    locked_submission.graded_by = user
+                    locked_submission.graded_at = dj_timezone.now()
+                    locked_submission.save()
+                except DjangoValidationError as exc:
+                    raise as_drf_error(exc) from exc
             return Response(
-                AssignmentSubmissionSerializer(submission, context=self.get_serializer_context()).data,
+                AssignmentSubmissionSerializer(locked_submission, context=self.get_serializer_context()).data,
                 status=status.HTTP_200_OK,
             )
 
@@ -1366,19 +1439,25 @@ class SubmissionGradeView(AcademyScopedView, generics.GenericAPIView):
         rubric_scores = serializer.validated_data.get("rubric_scores", [])
         request_resubmission = serializer.validated_data.get("request_resubmission", False)
 
-        try:
-            submission.grade(
-                graded_by=request.user,
-                score=score,
-                feedback=feedback,
-                rubric_scores=rubric_scores,
-                request_resubmission=request_resubmission,
+        with transaction.atomic():
+            locked_submission = (
+                AssignmentSubmission.objects.select_for_update()
+                .select_related("assignment", "student")
+                .get(pk=submission.pk)
             )
-        except DjangoValidationError as exc:
-            raise as_drf_error(exc) from exc
+            try:
+                locked_submission.grade(
+                    graded_by=request.user,
+                    score=score,
+                    feedback=feedback,
+                    rubric_scores=rubric_scores,
+                    request_resubmission=request_resubmission,
+                )
+            except DjangoValidationError as exc:
+                raise as_drf_error(exc) from exc
 
         return Response(
-            AssignmentSubmissionSerializer(submission, context=self.get_serializer_context()).data,
+            AssignmentSubmissionSerializer(locked_submission, context=self.get_serializer_context()).data,
             status=status.HTTP_200_OK,
         )
 
@@ -1394,10 +1473,16 @@ class AcademySubmissionsListView(AcademyScopedView, generics.ListAPIView):
         org = self.organization
         membership = self.caller_membership
 
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
-        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
-        is_student = user.role == Role.STUDENT
-        is_parent = user.role == Role.PARENT
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
+        is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
+        is_student = user.role == Role.STUDENT and not is_manager and not is_teacher
+        is_parent = user.role == Role.PARENT and not is_manager and not is_teacher
 
         qs = (
             AssignmentSubmission.objects.in_organization(org)
@@ -1493,10 +1578,16 @@ class StudentWardAssessmentsView(AcademyScopedView, generics.GenericAPIView):
         org = self.organization
         membership = self.caller_membership
 
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
-        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
-        is_student = user.role == Role.STUDENT
-        is_parent = user.role == Role.PARENT
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
+        is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
+        is_student = user.role == Role.STUDENT and not is_manager and not is_teacher
+        is_parent = user.role == Role.PARENT and not is_manager and not is_teacher
 
         track_id = optional_int_param(request, "track_id")
 
@@ -1509,8 +1600,13 @@ class StudentWardAssessmentsView(AcademyScopedView, generics.GenericAPIView):
             student_id = optional_int_param(request, "student_id")
             if not student_id:
                 return Response({"detail": "Student ID required."}, status=status.HTTP_400_BAD_REQUEST)
+            from organizations.models import OrganizationMembership, StudentEnrollment
+
             target_student = User.objects.filter(pk=student_id, role=Role.STUDENT).first()
-            if not target_student:
+            if not target_student or not (
+                StudentEnrollment.objects.filter(organization=org, user=target_student).exists()
+                or OrganizationMembership.objects.filter(organization=org, user=target_student).exists()
+            ):
                 raise NotFound("Student not found.")
         else:
             raise PermissionDenied("Unauthorized role.")
@@ -1547,12 +1643,18 @@ class SubmissionAudioStreamView(AcademyScopedView, APIView):
         )
         user = request.user
         membership = self.caller_membership
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
-        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
+        is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
         is_student = submission.student_id == user.id
         is_parent = False
         if user.role == Role.PARENT:
-            is_parent = ParentLink.objects.filter(parent=user, student=submission.student).exists()
+            is_parent = children_in_organization(parent=user, organization=self.organization).filter(pk=submission.student_id).exists()
 
         if is_teacher and not is_manager:
             from .services import teacher_is_attached_to_student
@@ -1579,11 +1681,13 @@ class SubmissionAudioStreamView(AcademyScopedView, APIView):
                     submission.audio_recording.storage.signed_url(submission.audio_recording.name, expires_in=300)
                 )
             file_handle = submission.audio_recording.open("rb")
-            return FileResponse(
+            response = FileResponse(
                 file_handle,
                 content_type="audio/webm",
                 filename=os.path.basename(submission.audio_recording.name),
             )
+            response["X-Content-Type-Options"] = "nosniff"
+            return response
         except FileNotFoundError:
             raise Http404("Audio file not found on disk.")
 
@@ -1608,12 +1712,18 @@ class SubmissionAttachmentFileView(AcademyScopedView, APIView):
         )
         user = request.user
         membership = self.caller_membership
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
-        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
+        is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
         is_student = submission.student_id == user.id
         is_parent = False
         if user.role == Role.PARENT:
-            is_parent = ParentLink.objects.filter(parent=user, student=submission.student).exists()
+            is_parent = children_in_organization(parent=user, organization=self.organization).filter(pk=submission.student_id).exists()
 
         if is_teacher and not is_manager:
             from .services import teacher_is_attached_to_student
@@ -1634,10 +1744,13 @@ class SubmissionAttachmentFileView(AcademyScopedView, APIView):
 
         try:
             file_handle = submission.attachment_file.open("rb")
-            return FileResponse(
+            response = FileResponse(
                 file_handle,
+                as_attachment=True,
                 filename=os.path.basename(submission.attachment_file.name),
             )
+            response["X-Content-Type-Options"] = "nosniff"
+            return response
         except FileNotFoundError:
             raise Http404("Attachment file not found on disk.")
 
@@ -1660,15 +1773,36 @@ class AssignmentResourceFileView(AcademyScopedView, APIView):
             StudentAssignment.objects.in_organization(self.organization),
             pk=kwargs["pk"],
         )
+        user = request.user
+        membership = self.caller_membership
+        is_staff_here = bool(
+            user.is_superuser
+            or (
+                membership
+                and membership.role
+                in [OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.TEACHER]
+            )
+        )
+        if assignment.assigned_student_id and not is_staff_here:
+            if user.role == Role.STUDENT and assignment.assigned_student_id != user.id:
+                raise PermissionDenied("You do not have permission to access this resource.")
+            if user.role == Role.PARENT and not children_in_organization(
+                parent=user, organization=self.organization
+            ).filter(pk=assignment.assigned_student_id).exists():
+                raise PermissionDenied("You do not have permission to access this resource.")
+
         if not assignment.resource_file:
             raise Http404("No resource file attached to this assignment.")
 
         try:
             file_handle = assignment.resource_file.open("rb")
-            return FileResponse(
+            response = FileResponse(
                 file_handle,
+                as_attachment=True,
                 filename=os.path.basename(assignment.resource_file.name),
             )
+            response["X-Content-Type-Options"] = "nosniff"
+            return response
         except FileNotFoundError:
             raise Http404("Resource file not found on disk.")
 
@@ -1693,15 +1827,24 @@ class SessionalExamListCreateView(AcademyScopedView, generics.ListCreateAPIView)
             .select_related("track", "level", "created_by", "reviewed_by")
             .prefetch_related("questions")
         )
-        # Students only see published exams
+        # Students and parents only see published exams
         user = self.request.user
-        if getattr(user, "role", None) == Role.STUDENT:
+        membership = self.caller_membership
+        is_staff_here = bool(
+            user.is_superuser
+            or (
+                membership
+                and membership.role
+                in [OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.TEACHER]
+            )
+        )
+        if not is_staff_here:
             qs = qs.filter(status=SessionalExamStatus.PUBLISHED)
 
-        track_id = self.request.query_params.get("track_id")
+        track_id = optional_int_param(self.request, "track_id")
         if track_id:
             qs = qs.filter(track_id=track_id)
-        level_id = self.request.query_params.get("level_id")
+        level_id = optional_int_param(self.request, "level_id")
         if level_id:
             qs = qs.filter(level_id=level_id)
         status_param = self.request.query_params.get("status")
@@ -1716,8 +1859,14 @@ class SessionalExamListCreateView(AcademyScopedView, generics.ListCreateAPIView)
     def create(self, request, *args, **kwargs):
         membership = self.caller_membership
         user = request.user
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
-        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
+        is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
         if not (is_manager or is_teacher):
             raise PermissionDenied("Only teachers and academy managers can set sessional exams.")
 
@@ -1743,18 +1892,37 @@ class SessionalExamDetailView(AcademyScopedView, generics.RetrieveUpdateDestroyA
     permission_classes = [IsAuthenticated, IsOrganizationMember]
 
     def get_queryset(self):
-        return (
+        qs = (
             SessionalExam.objects.in_organization(self.organization)
             .select_related("track", "level", "created_by", "reviewed_by")
             .prefetch_related("questions")
         )
+        user = self.request.user
+        membership = self.caller_membership
+        is_staff_here = bool(
+            user.is_superuser
+            or (
+                membership
+                and membership.role
+                in [OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.TEACHER]
+            )
+        )
+        if not is_staff_here:
+            qs = qs.filter(status=SessionalExamStatus.PUBLISHED)
+        return qs
 
     def patch(self, request, *args, **kwargs):
         exam = self.get_object()
         membership = self.caller_membership
         user = request.user
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
-        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
+        is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
         is_creator = exam.created_by_id == user.id
 
         if not (is_manager or (is_teacher and is_creator)):
@@ -1782,7 +1950,13 @@ class SessionalExamDetailView(AcademyScopedView, generics.RetrieveUpdateDestroyA
         exam = self.get_object()
         membership = self.caller_membership
         user = request.user
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
         is_creator = exam.created_by_id == user.id
 
         if not (is_manager or is_creator):
@@ -1803,7 +1977,13 @@ class SessionalExamReviewView(AcademyScopedView, APIView):
     def post(self, request, pk, *args, **kwargs):
         membership = self.caller_membership
         user = request.user
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
         if not is_manager:
             raise PermissionDenied("Only the academy owner or administrator can review and approve sessional exams.")
 
@@ -1843,8 +2023,14 @@ class SessionalExamQuestionManageView(AcademyScopedView, APIView):
     def _check_modify_permission(self, request, exam):
         membership = self.caller_membership
         user = request.user
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
-        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
+        is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
         is_creator = exam.created_by_id == user.id
 
         if not (is_manager or (is_teacher and is_creator)):
@@ -1863,14 +2049,21 @@ class SessionalExamQuestionManageView(AcademyScopedView, APIView):
             pk=pk,
         )
         self._check_modify_permission(request, exam)
-        serializer = SessionalExamQuestionSerializer(data=request.data)
+        serializer = SessionalExamQuestionSerializer(data=request.data, context={"request": request})
         serializer.is_valid(raise_exception=True)
-        question = serializer.save(exam=exam)
-        exam.recalculate_total_marks()
+        with transaction.atomic():
+            question = serializer.save(exam=exam)
+            exam.recalculate_total_marks()
         return Response(
-            SessionalExamQuestionSerializer(question).data,
+            SessionalExamQuestionSerializer(question, context={"request": request}).data,
             status=status.HTTP_201_CREATED,
         )
+
+
+class SessionalExamQuestionDetailManageView(SessionalExamQuestionManageView):
+    """Update or delete a specific question on a Sessional Exam."""
+
+    http_method_names = ["patch", "delete", "head", "options"]
 
     @extend_schema(
         request=SessionalExamQuestionSerializer,
@@ -1883,11 +2076,14 @@ class SessionalExamQuestionManageView(AcademyScopedView, APIView):
         )
         self._check_modify_permission(request, exam)
         question = get_object_or_404(exam.questions.all(), pk=question_pk)
-        serializer = SessionalExamQuestionSerializer(question, data=request.data, partial=True)
+        serializer = SessionalExamQuestionSerializer(
+            question, data=request.data, partial=True, context={"request": request}
+        )
         serializer.is_valid(raise_exception=True)
-        question = serializer.save()
-        exam.recalculate_total_marks()
-        return Response(SessionalExamQuestionSerializer(question).data)
+        with transaction.atomic():
+            question = serializer.save()
+            exam.recalculate_total_marks()
+        return Response(SessionalExamQuestionSerializer(question, context={"request": request}).data)
 
     @extend_schema(
         responses={204: OpenApiResponse(description="Question deleted")},
@@ -1899,8 +2095,9 @@ class SessionalExamQuestionManageView(AcademyScopedView, APIView):
         )
         self._check_modify_permission(request, exam)
         question = get_object_or_404(exam.questions.all(), pk=question_pk)
-        question.delete()
-        exam.recalculate_total_marks()
+        with transaction.atomic():
+            question.delete()
+            exam.recalculate_total_marks()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
@@ -1965,12 +2162,11 @@ class SessionalExamTakeSubmitView(AcademyScopedView, APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        existing = SessionalExamSubmission.objects.filter(exam=exam, student=request.user).first()
-        if existing and existing.status in [SubmissionStatus.SUBMITTED, SubmissionStatus.GRADED]:
-            return Response(
-                {"detail": "You have already submitted this examination."},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
+        now = dj_timezone.now()
+        if exam.start_date and now < exam.start_date:
+            raise ValidationError({"detail": "This examination has not started yet."})
+        if exam.end_date and now > exam.end_date:
+            raise ValidationError({"detail": "The submission deadline for this examination has passed."})
 
         data = request.data
         if hasattr(data, "dict"):
@@ -1979,11 +2175,10 @@ class SessionalExamTakeSubmitView(AcademyScopedView, APIView):
             if "answers" in data:
                 raw_answers = data.get("answers")
                 if isinstance(raw_answers, str):
-                    import json
                     try:
                         data_dict["answers"] = json.loads(raw_answers)
-                    except Exception:
-                        data_dict["answers"] = raw_answers
+                    except json.JSONDecodeError as exc:
+                        raise ValidationError({"answers": ["Invalid JSON payload for answers."]}) from exc
                 else:
                     data_dict["answers"] = raw_answers
             data = data_dict
@@ -1993,6 +2188,17 @@ class SessionalExamTakeSubmitView(AcademyScopedView, APIView):
         answers_data = serializer.validated_data["answers"]
 
         with transaction.atomic():
+            existing = (
+                SessionalExamSubmission.objects.select_for_update()
+                .filter(exam=exam, student=request.user)
+                .first()
+            )
+            if existing and existing.status in [SubmissionStatus.SUBMITTED, SubmissionStatus.GRADED]:
+                return Response(
+                    {"detail": "You have already submitted this examination."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
             if not existing:
                 submission = SessionalExamSubmission.objects.create(
                     exam=exam,
@@ -2005,7 +2211,6 @@ class SessionalExamTakeSubmitView(AcademyScopedView, APIView):
                 submission.submitted_at = dj_timezone.now()
                 submission.save()
 
-            has_manual_questions = False
             for ans_item in answers_data:
                 question = get_object_or_404(exam.questions.all(), pk=ans_item["question_id"])
                 audio_file = ans_item.get("audio_recording")
@@ -2014,6 +2219,11 @@ class SessionalExamTakeSubmitView(AcademyScopedView, APIView):
                         request.FILES.get(f"audio_question_{question.pk}")
                         or request.FILES.get(f"audio_{question.pk}")
                     )
+                if audio_file:
+                    try:
+                        validate_placement_audio(audio_file)
+                    except DjangoValidationError as exc:
+                        raise as_drf_error(exc) from exc
                 selected_option = (ans_item.get("selected_option") or "").strip()
                 written_resp = ans_item.get("written_response", "")
 
@@ -2033,14 +2243,15 @@ class SessionalExamTakeSubmitView(AcademyScopedView, APIView):
                         else:
                             defaults["marks_awarded"] = Decimal("0.00")
                             defaults["teacher_comment"] = f"Auto-graded: Incorrect (Selected {selected_option or 'None'})"
-                else:
-                    has_manual_questions = True
 
-                ExamQuestionAnswer.objects.update_or_create(
-                    submission=submission,
-                    question=question,
-                    defaults=defaults,
-                )
+                try:
+                    ExamQuestionAnswer.objects.update_or_create(
+                        submission=submission,
+                        question=question,
+                        defaults=defaults,
+                    )
+                except DjangoValidationError as exc:
+                    raise as_drf_error(exc) from exc
 
             # If all exam questions are objective, automatically calculate final score and grade submission
             all_questions = exam.questions.all()
@@ -2080,16 +2291,20 @@ class SessionalExamGradeView(AcademyScopedView, APIView):
         general_feedback = serializer.validated_data.get("general_feedback", "")
 
         with transaction.atomic():
+            submission = get_object_or_404(
+                exam.submissions.select_for_update().select_related("student", "exam"),
+                pk=submission_pk,
+            )
             for g_item in grades_data:
                 q_id = g_item["question_id"]
                 marks_awarded = g_item["marks_awarded"]
                 comment = g_item.get("teacher_comment", "")
 
                 question = get_object_or_404(exam.questions.all(), pk=q_id)
-                if marks_awarded > question.marks_allotted:
+                if marks_awarded < Decimal("0.00") or marks_awarded > question.marks_allotted:
                     return Response(
                         {
-                            "detail": f"Marks awarded ({marks_awarded}) for Question {question.question_number} cannot exceed mark allotted ({question.marks_allotted})."
+                            "detail": f"Marks awarded ({marks_awarded}) for Question {question.question_number} must be between 0 and {question.marks_allotted}."
                         },
                         status=status.HTTP_400_BAD_REQUEST,
                     )
@@ -2128,18 +2343,16 @@ class ParentWardSessionalExamsView(AcademyScopedView, APIView):
         responses={200: SessionalExamSubmissionSerializer(many=True)},
     )
     def get(self, request, student_id, *args, **kwargs):
-        from accounts.models import ParentLink
-        link_exists = ParentLink.objects.filter(
+        student = children_in_organization(
             parent=request.user,
-            student_id=student_id,
-        ).exists()
-        if not link_exists:
+            organization=self.organization,
+        ).filter(pk=student_id).first()
+        if not student:
             return Response(
                 {"detail": "You do not have a verified parent link to this student."},
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        student = get_object_or_404(User, pk=student_id)
         submissions = (
             SessionalExamSubmission.objects.filter(
                 exam__organization=self.organization,
@@ -2185,12 +2398,18 @@ class SessionalExamAnswerAudioStreamView(AcademyScopedView, APIView):
 
         user = request.user
         membership = self.caller_membership
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
-        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
+        is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
         is_student = submission.student_id == user.id
         is_parent = False
         if user.role == Role.PARENT:
-            is_parent = ParentLink.objects.filter(parent=user, student=submission.student).exists()
+            is_parent = children_in_organization(parent=user, organization=self.organization).filter(pk=submission.student_id).exists()
 
         if not (is_manager or is_teacher or is_student or is_parent):
             raise PermissionDenied("You do not have permission to access this exam audio recording.")
@@ -2206,11 +2425,13 @@ class SessionalExamAnswerAudioStreamView(AcademyScopedView, APIView):
                     answer.audio_recording.storage.signed_url(answer.audio_recording.name, expires_in=300)
                 )
             file_handle = answer.audio_recording.open("rb")
-            return FileResponse(
+            response = FileResponse(
                 file_handle,
                 content_type="audio/webm",
                 filename=os.path.basename(answer.audio_recording.name),
             )
+            response["X-Content-Type-Options"] = "nosniff"
+            return response
         except FileNotFoundError:
             raise Http404("Audio file not found on disk.")
 
@@ -2236,12 +2457,18 @@ class AssignmentQuestionAudioMediaView(AcademyScopedView, APIView):
         user = request.user
         membership = self.caller_membership
 
-        is_manager = (membership and membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]) or user.role == Role.LEAD
-        is_teacher = (membership and membership.role == OrganizationRole.TEACHER) or user.role in [Role.LEAD, Role.SUB]
+        is_manager = bool(
+            membership
+            and (
+                membership.role in [OrganizationRole.OWNER, OrganizationRole.ADMIN]
+                or (membership.role == OrganizationRole.TEACHER and user.role == Role.LEAD)
+            )
+        )
+        is_teacher = bool(membership and membership.role == OrganizationRole.TEACHER)
         is_student = submission.student_id == user.id
         is_parent = False
         if user.role == Role.PARENT:
-            is_parent = ParentLink.objects.filter(parent=user, student=submission.student).exists()
+            is_parent = children_in_organization(parent=user, organization=self.organization).filter(pk=submission.student_id).exists()
 
         if not (is_manager or is_teacher or is_student or is_parent):
             raise PermissionDenied("You do not have permission to access this audio recording.")
@@ -2257,11 +2484,13 @@ class AssignmentQuestionAudioMediaView(AcademyScopedView, APIView):
                     answer.audio_recording.storage.signed_url(answer.audio_recording.name, expires_in=300)
                 )
             file_handle = answer.audio_recording.open("rb")
-            return FileResponse(
+            response = FileResponse(
                 file_handle,
                 content_type="audio/webm",
                 filename=os.path.basename(answer.audio_recording.name),
             )
+            response["X-Content-Type-Options"] = "nosniff"
+            return response
         except FileNotFoundError:
             raise Http404("Audio file not found on disk.")
 
@@ -2306,10 +2535,12 @@ class StudentSessionalReportCardView(AcademyScopedView, APIView):
 
         if fmt == "pdf" or download:
             pdf_bytes = generate_sessional_report_pdf(report_data)
-            safe_session = (report_data.get("academic_session") or "session").replace(" ", "_").replace("/", "-")
-            filename = f"Report_Sheet_{student.username}_{safe_session}.pdf"
+            safe_user = re.sub(r"[^A-Za-z0-9._-]", "_", student.username)
+            safe_session = re.sub(r"[^A-Za-z0-9._-]", "_", report_data.get("academic_session") or "session")
+            filename = f"Report_Sheet_{safe_user}_{safe_session}.pdf"
             response = HttpResponse(pdf_bytes, content_type="application/pdf")
             response["Content-Disposition"] = f'attachment; filename="{filename}"'
+            response["X-Content-Type-Options"] = "nosniff"
             return response
 
         return Response(report_data, status=status.HTTP_200_OK)
