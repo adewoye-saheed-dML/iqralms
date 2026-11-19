@@ -41,9 +41,11 @@ logger = logging.getLogger(__name__)
 from .models import (
     InvitationStatus,
     MembershipStatus,
+    NameChangeRequestStatus,
     Organization,
     OrganizationInvitation,
     OrganizationMembership,
+    OrganizationNameChangeRequest,
     OrganizationRole,
 )
 
@@ -943,4 +945,108 @@ class OrganizationInvitationRegisterResponseSerializer(serializers.Serializer):
     user = UserSerializer(read_only=True)
     membership = OrganizationMembershipSerializer(read_only=True)
     detail = serializers.CharField(read_only=True)
+
+
+class OrganizationNameChangeRequestSerializer(serializers.ModelSerializer):
+    """Read shape for an academy's creator-reviewed name change request."""
+
+    requested_by_username = serializers.CharField(
+        source="requested_by.username", read_only=True, default=""
+    )
+    reviewed_by_username = serializers.CharField(
+        source="reviewed_by.username", read_only=True, default=""
+    )
+    status_display = serializers.CharField(source="get_status_display", read_only=True)
+
+    class Meta:
+        model = OrganizationNameChangeRequest
+        fields = [
+            "id",
+            "organization",
+            "current_name",
+            "requested_name",
+            "reason",
+            "status",
+            "status_display",
+            "requested_by",
+            "requested_by_username",
+            "reviewed_by",
+            "reviewed_by_username",
+            "review_notes",
+            "reviewed_at",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = fields
+
+
+class OrganizationNameChangeRequestCreateSerializer(serializers.Serializer):
+    """Payload for an academy owner/admin to request an official name change."""
+
+    requested_name = serializers.CharField(max_length=120, required=True, allow_blank=False)
+    reason = serializers.CharField(max_length=1000, required=True, allow_blank=False)
+
+    def validate_requested_name(self, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError("Please enter the requested academy name.")
+        organization = self.context["organization"]
+        if cleaned.lower() == organization.name.strip().lower():
+            raise serializers.ValidationError(
+                "Requested name must be different from the current academy name."
+            )
+        return cleaned
+
+    def validate_reason(self, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise serializers.ValidationError(
+                "Please provide a brief reason for the academy name change request."
+            )
+        return cleaned
+
+    def validate(self, attrs):
+        organization = self.context["organization"]
+        if OrganizationNameChangeRequest.objects.filter(
+            organization=organization,
+            status=NameChangeRequestStatus.PENDING,
+        ).exists():
+            raise serializers.ValidationError(
+                {
+                    "detail": (
+                        "A name change request is already pending platform creator approval "
+                        "for this academy."
+                    )
+                }
+            )
+        return attrs
+
+    def create(self, validated_data):
+        organization = self.context["organization"]
+        request = self.context["request"]
+        with transaction.atomic():
+            locked_org = Organization.objects.select_for_update().get(pk=organization.pk)
+            if OrganizationNameChangeRequest.objects.filter(
+                organization=locked_org,
+                status=NameChangeRequestStatus.PENDING,
+            ).exists():
+                raise serializers.ValidationError(
+                    {
+                        "detail": (
+                            "A name change request is already pending platform creator approval "
+                            "for this academy."
+                        )
+                    }
+                )
+            try:
+                return OrganizationNameChangeRequest.objects.create(
+                    organization=locked_org,
+                    current_name=locked_org.name,
+                    requested_name=validated_data["requested_name"],
+                    reason=validated_data["reason"],
+                    requested_by=request.user,
+                    status=NameChangeRequestStatus.PENDING,
+                )
+            except DjangoValidationError as exc:
+                raise as_drf_error(exc) from exc
 

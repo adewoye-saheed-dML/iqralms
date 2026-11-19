@@ -38,8 +38,10 @@ from rest_framework.response import Response
 
 from .models import (
     InvitationStatus,
+    NameChangeRequestStatus,
     OrganizationInvitation,
     OrganizationMembership,
+    OrganizationNameChangeRequest,
     OrganizationRole,
     active_membership,
 )
@@ -58,6 +60,8 @@ from .serializers import (
     OrganizationInvitationSerializer,
     OrganizationMembershipSerializer,
     OrganizationMembershipUpdateSerializer,
+    OrganizationNameChangeRequestCreateSerializer,
+    OrganizationNameChangeRequestSerializer,
     OrganizationSerializer,
     StudentDetailSerializer,
     StudentEnrollmentCreateSerializer,
@@ -182,7 +186,9 @@ class OrganizationDetailView(OrganizationScopedMixin, generics.RetrieveUpdateAPI
     tenant the caller does not belong to.
 
     Every active role may read the academy. Only owner and admin can update
-    academy settings such as currency, name, or timezone.
+    academy settings such as currency or timezone. Academy ``name`` and ``slug``
+    are locked after registration and require platform creator approval via
+    ``/api/organizations/{organization_pk}/name-change-requests/``.
     """
 
     serializer_class = OrganizationSerializer
@@ -190,6 +196,36 @@ class OrganizationDetailView(OrganizationScopedMixin, generics.RetrieveUpdateAPI
 
     def get_object(self):
         return self.organization
+
+    @staticmethod
+    def _is_platform_creator(user) -> bool:
+        return bool(
+            getattr(user, "is_superuser", False)
+            or getattr(user, "is_staff", False)
+            or getattr(user, "is_platform_admin", False)
+        )
+
+    def _enforce_protected_identity_fields(self, request):
+        if self._is_platform_creator(request.user):
+            return
+        if not hasattr(request, "data") or not isinstance(request.data, dict):
+            return
+        org = self.organization
+        if "name" in request.data:
+            raw_name = request.data.get("name")
+            submitted_name = raw_name.strip() if isinstance(raw_name, str) else raw_name
+            if submitted_name != org.name:
+                raise PermissionDenied(
+                    "Academy name cannot be changed directly. Submit a name change "
+                    "request for platform creator approval."
+                )
+        if "slug" in request.data:
+            raw_slug = request.data.get("slug")
+            submitted_slug = raw_slug.strip() if isinstance(raw_slug, str) else raw_slug
+            if submitted_slug != org.slug:
+                raise PermissionDenied(
+                    "Academy subdomain slug cannot be changed without platform creator approval."
+                )
 
     def check_permissions(self, request):
         super().check_permissions(request)
@@ -218,23 +254,147 @@ class OrganizationDetailView(OrganizationScopedMixin, generics.RetrieveUpdateAPI
             200: OpenApiResponse(response=OrganizationSerializer),
             400: OpenApiResponse(description="Invalid organization data."),
             401: OpenApiResponse(description="Not authenticated."),
-            403: OpenApiResponse(description="Only owner or admin can edit organization settings."),
+            403: OpenApiResponse(
+                description=(
+                    "Only owner or admin can edit organization settings, and academy "
+                    "name/slug changes require platform creator approval."
+                )
+            ),
+        },
+    )
+    def put(self, request, *args, **kwargs):
+        self._enforce_protected_identity_fields(request)
+        previous_name = self.organization.name
+        updated_fields = sorted(request.data.keys()) if isinstance(request.data, dict) else []
+        response = super().put(request, *args, **kwargs)
+        self._record_settings_update(request, updated_fields, previous_name)
+        return response
+
+    @extend_schema(
+        request=OrganizationSerializer,
+        responses={
+            200: OpenApiResponse(response=OrganizationSerializer),
+            400: OpenApiResponse(description="Invalid organization data."),
+            401: OpenApiResponse(description="Not authenticated."),
+            403: OpenApiResponse(
+                description=(
+                    "Only owner or admin can edit organization settings, and academy "
+                    "name/slug changes require platform creator approval."
+                )
+            ),
         },
     )
     def patch(self, request, *args, **kwargs):
+        self._enforce_protected_identity_fields(request)
+        previous_name = self.organization.name
         updated_fields = sorted(request.data.keys()) if isinstance(request.data, dict) else []
         response = super().patch(request, *args, **kwargs)
+        self._record_settings_update(request, updated_fields, previous_name)
+        return response
+
+    def _record_settings_update(self, request, updated_fields, previous_name):
+        from audit_logs.models import AuditAction
+        from audit_logs.services import record_event
+
+        self.organization.refresh_from_db()
+        if self.organization.name != previous_name:
+            record_event(
+                organization=self.organization,
+                actor=request.user,
+                action=AuditAction.ORGANIZATION_NAME_CHANGED,
+                target=self.organization,
+                metadata={
+                    "previous_name": previous_name,
+                    "new_name": self.organization.name,
+                    "updated_fields": updated_fields,
+                },
+            )
+        else:
+            record_event(
+                organization=self.organization,
+                actor=request.user,
+                action=AuditAction.ORGANIZATION_SETTINGS_UPDATED,
+                target=self.organization,
+                metadata={"updated_fields": updated_fields},
+            )
+
+
+class OrganizationNameChangeRequestListCreateView(
+    OrganizationScopedMixin, generics.ListCreateAPIView
+):
+    """GET/POST /api/organizations/{organization_pk}/name-change-requests/
+
+    Academy owners and administrators view past requests or submit a new academy
+    name change request for platform creator approval.
+    """
+
+    permission_classes = [IsAuthenticated, CanManageOrganizationMemberships]
+    organization_url_kwarg = "organization_pk"
+
+    def get_queryset(self):
+        return (
+            OrganizationNameChangeRequest.objects.filter(
+                organization_id=self.organization_id
+            )
+            .select_related("requested_by", "reviewed_by", "organization")
+            .order_by("-created_at", "-pk")
+        )
+
+    def get_serializer_class(self):
+        if self.request.method == "POST":
+            return OrganizationNameChangeRequestCreateSerializer
+        return OrganizationNameChangeRequestSerializer
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        context["organization"] = self.organization
+        return context
+
+    @extend_schema(
+        responses={
+            200: OrganizationNameChangeRequestSerializer(many=True),
+            401: OpenApiResponse(description="Not authenticated."),
+            403: OpenApiResponse(description="Not an owner or administrator here."),
+        }
+    )
+    def get(self, request, *args, **kwargs):
+        return super().get(request, *args, **kwargs)
+
+    @extend_schema(
+        request=OrganizationNameChangeRequestCreateSerializer,
+        responses={
+            201: OrganizationNameChangeRequestSerializer,
+            400: OpenApiResponse(
+                description="Invalid request data or a pending request already exists."
+            ),
+            401: OpenApiResponse(description="Not authenticated."),
+            403: OpenApiResponse(description="Not an owner or administrator here."),
+        },
+    )
+    def post(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        name_request = serializer.save()
+
         from audit_logs.models import AuditAction
         from audit_logs.services import record_event
 
         record_event(
             organization=self.organization,
             actor=request.user,
-            action=AuditAction.ORGANIZATION_SETTINGS_UPDATED,
-            target=self.organization,
-            metadata={"updated_fields": updated_fields},
+            action=AuditAction.ORGANIZATION_NAME_CHANGE_REQUESTED,
+            target=name_request,
+            metadata={
+                "current_name": name_request.current_name,
+                "requested_name": name_request.requested_name,
+                "reason": name_request.reason,
+            },
         )
-        return response
+
+        body = OrganizationNameChangeRequestSerializer(
+            name_request, context=self.get_serializer_context()
+        ).data
+        return Response(body, status=status.HTTP_201_CREATED)
 
 
 # --- Memberships -------------------------------------------------------------

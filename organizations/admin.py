@@ -17,7 +17,12 @@ Two rules the admin keeps rather than relaxes:
 
 from django.contrib import admin
 
-from .models import Organization, OrganizationMembership, StudentEnrollment
+from .models import (
+    Organization,
+    OrganizationMembership,
+    OrganizationNameChangeRequest,
+    StudentEnrollment,
+)
 
 
 class OrganizationMembershipInline(admin.TabularInline):
@@ -76,3 +81,20 @@ class StudentEnrollmentAdmin(admin.ModelAdmin):
     )
     autocomplete_fields = ("organization", "user")
     readonly_fields = ("created_at", "updated_at")
+
+
+@admin.register(OrganizationNameChangeRequest)
+class OrganizationNameChangeRequestAdmin(admin.ModelAdmin):
+    list_display = (
+        "organization",
+        "current_name",
+        "requested_name",
+        "status",
+        "requested_by",
+        "reviewed_by",
+        "created_at",
+    )
+    list_filter = ("status", "created_at")
+    search_fields = ("organization__name", "organization__slug", "current_name", "requested_name")
+    autocomplete_fields = ("organization", "requested_by", "reviewed_by")
+    readonly_fields = ("created_at", "updated_at", "reviewed_at")

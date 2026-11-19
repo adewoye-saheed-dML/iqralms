@@ -1129,3 +1129,135 @@ class OrganizationBrandingAPITests(TenantWorld):
             ).exists()
         )
 
+
+class OrganizationNameProtectionAndRequestAPITests(TenantWorld):
+    """Academy names & slugs are locked from unilateral edits; renames require creator approval."""
+
+    def name_requests_url(self, organization):
+        return reverse("organizations:name-change-request-list", args=[organization.pk])
+
+    def test_owner_cannot_change_academy_name_directly_via_patch(self):
+        original_name = self.org_a.name
+        resp = self.as_user(self.owner_a).patch(
+            detail_url(self.org_a),
+            {"name": "Renamed Without Permission"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertIn("creator approval", str(resp.data).lower())
+        self.org_a.refresh_from_db()
+        self.assertEqual(self.org_a.name, original_name)
+
+    def test_admin_cannot_change_academy_name_or_slug_directly_via_patch_or_put(self):
+        original_name = self.org_a.name
+        original_slug = self.org_a.slug
+
+        patch_name = self.as_user(self.admin_a).patch(
+            detail_url(self.org_a),
+            {"name": "Sneaky Rename"},
+            format="json",
+        )
+        self.assertEqual(patch_name.status_code, status.HTTP_403_FORBIDDEN)
+
+        patch_slug = self.as_user(self.admin_a).patch(
+            detail_url(self.org_a),
+            {"slug": "sneaky-slug"},
+            format="json",
+        )
+        self.assertEqual(patch_slug.status_code, status.HTTP_403_FORBIDDEN)
+
+        put_name = self.as_user(self.admin_a).put(
+            detail_url(self.org_a),
+            {
+                "name": "Put Rename",
+                "slug": original_slug,
+                "timezone": self.org_a.timezone,
+            },
+            format="json",
+        )
+        self.assertEqual(put_name.status_code, status.HTTP_403_FORBIDDEN)
+
+        self.org_a.refresh_from_db()
+        self.assertEqual(self.org_a.name, original_name)
+        self.assertEqual(self.org_a.slug, original_slug)
+
+    def test_owner_can_still_update_timezone_and_currency_without_changing_name(self):
+        resp = self.as_user(self.owner_a).patch(
+            detail_url(self.org_a),
+            {"timezone": "Europe/London", "currency": "GBP"},
+            format="json",
+        )
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.org_a.refresh_from_db()
+        self.assertEqual(self.org_a.timezone, "Europe/London")
+        self.assertEqual(self.org_a.currency, "GBP")
+        self.assertEqual(self.org_a.name, "Academy A")
+
+    def test_owner_can_submit_and_list_name_change_requests_and_duplicates_are_blocked(self):
+        from audit_logs.models import AuditAction, AuditLog
+        from organizations.models import NameChangeRequestStatus, OrganizationNameChangeRequest
+
+        # Same name rejected
+        same_resp = self.as_user(self.owner_a).post(
+            self.name_requests_url(self.org_a),
+            {"requested_name": "Academy A", "reason": "No change"},
+            format="json",
+        )
+        self.assertEqual(same_resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+        # Valid request succeeds
+        create_resp = self.as_user(self.owner_a).post(
+            self.name_requests_url(self.org_a),
+            {
+                "requested_name": "Al-Fajr Quran Institute",
+                "reason": "Official legal rebrand registered with charity commission.",
+            },
+            format="json",
+        )
+        self.assertEqual(create_resp.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(create_resp.data["current_name"], "Academy A")
+        self.assertEqual(create_resp.data["requested_name"], "Al-Fajr Quran Institute")
+        self.assertEqual(create_resp.data["status"], NameChangeRequestStatus.PENDING)
+
+        # Academy name itself has NOT changed yet
+        self.org_a.refresh_from_db()
+        self.assertEqual(self.org_a.name, "Academy A")
+
+        # Audit log recorded
+        self.assertTrue(
+            AuditLog.objects.filter(
+                organization=self.org_a,
+                action=AuditAction.ORGANIZATION_NAME_CHANGE_REQUESTED,
+            ).exists()
+        )
+
+        # Duplicate pending request blocked
+        dup_resp = self.as_user(self.admin_a).post(
+            self.name_requests_url(self.org_a),
+            {"requested_name": "Another Name", "reason": "Duplicate"},
+            format="json",
+        )
+        self.assertEqual(dup_resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            OrganizationNameChangeRequest.objects.filter(organization=self.org_a).count(),
+            1,
+        )
+
+        # Owner can list their academy's requests
+        list_resp = self.as_user(self.owner_a).get(self.name_requests_url(self.org_a))
+        self.assertEqual(list_resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(list_resp.data), 1)
+        self.assertEqual(list_resp.data[0]["requested_name"], "Al-Fajr Quran Institute")
+
+    def test_teacher_outsider_and_other_tenant_owner_cannot_access_name_change_requests(self):
+        for user in (self.teacher_a, self.staff_a, self.outsider, self.owner_b):
+            with self.subTest(user=user.username):
+                get_resp = self.as_user(user).get(self.name_requests_url(self.org_a))
+                self.assertEqual(get_resp.status_code, status.HTTP_403_FORBIDDEN)
+                post_resp = self.as_user(user).post(
+                    self.name_requests_url(self.org_a),
+                    {"requested_name": "Unauthorized Name", "reason": "Test"},
+                    format="json",
+                )
+                self.assertEqual(post_resp.status_code, status.HTTP_403_FORBIDDEN)
+

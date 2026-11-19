@@ -4758,6 +4758,81 @@ paths:
             owner.
         '404':
           description: No such membership in this organization.
+  /api/organizations/{organization_pk}/name-change-requests/:
+    get:
+      operationId: organizations_name_change_requests_list
+      description: |-
+        GET/POST /api/organizations/{organization_pk}/name-change-requests/
+
+        Academy owners and administrators view past requests or submit a new academy
+        name change request for platform creator approval.
+      parameters:
+      - in: path
+        name: organization_pk
+        schema:
+          type: integer
+        required: true
+      tags:
+      - organizations
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/OrganizationNameChangeRequest'
+          description: ''
+        '401':
+          description: Not authenticated.
+        '403':
+          description: Not an owner or administrator here.
+    post:
+      operationId: organizations_name_change_requests_create
+      description: |-
+        GET/POST /api/organizations/{organization_pk}/name-change-requests/
+
+        Academy owners and administrators view past requests or submit a new academy
+        name change request for platform creator approval.
+      parameters:
+      - in: path
+        name: organization_pk
+        schema:
+          type: integer
+        required: true
+      tags:
+      - organizations
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OrganizationNameChangeRequestCreate'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/OrganizationNameChangeRequestCreate'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/OrganizationNameChangeRequestCreate'
+        required: true
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '201':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationNameChangeRequest'
+          description: ''
+        '400':
+          description: Invalid request data or a pending request already exists.
+        '401':
+          description: Not authenticated.
+        '403':
+          description: Not an owner or administrator here.
   /api/organizations/{organization_pk}/students/:
     get:
       operationId: organizations_students_list
@@ -4957,7 +5032,9 @@ paths:
         tenant the caller does not belong to.
 
         Every active role may read the academy. Only owner and admin can update
-        academy settings such as currency, name, or timezone.
+        academy settings such as currency or timezone. Academy ``name`` and ``slug``
+        are locked after registration and require platform creator approval via
+        ``/api/organizations/{organization_pk}/name-change-requests/``.
       parameters:
       - in: path
         name: id
@@ -4991,7 +5068,9 @@ paths:
         tenant the caller does not belong to.
 
         Every active role may read the academy. Only owner and admin can update
-        academy settings such as currency, name, or timezone.
+        academy settings such as currency or timezone. Academy ``name`` and ``slug``
+        are locked after registration and require platform creator approval via
+        ``/api/organizations/{organization_pk}/name-change-requests/``.
       parameters:
       - in: path
         name: id
@@ -5022,6 +5101,13 @@ paths:
               schema:
                 $ref: '#/components/schemas/Organization'
           description: ''
+        '400':
+          description: Invalid organization data.
+        '401':
+          description: Not authenticated.
+        '403':
+          description: Only owner or admin can edit organization settings, and academy
+            name/slug changes require platform creator approval.
     patch:
       operationId: organizations_partial_update
       description: |-
@@ -5033,7 +5119,9 @@ paths:
         tenant the caller does not belong to.
 
         Every active role may read the academy. Only owner and admin can update
-        academy settings such as currency, name, or timezone.
+        academy settings such as currency or timezone. Academy ``name`` and ``slug``
+        are locked after registration and require platform creator approval via
+        ``/api/organizations/{organization_pk}/name-change-requests/``.
       parameters:
       - in: path
         name: id
@@ -5068,7 +5156,8 @@ paths:
         '401':
           description: Not authenticated.
         '403':
-          description: Only owner or admin can edit organization settings.
+          description: Only owner or admin can edit organization settings, and academy
+            name/slug changes require platform creator approval.
   /api/organizations/{id}/branding/:
     get:
       operationId: organizations_branding_retrieve
@@ -5877,12 +5966,23 @@ paths:
         name: category
         schema:
           type: string
-        description: Filter category (Billing, Academies, Curriculum, Security)
+        description: Filter category (Billing, Academies, Curriculum, Security, Scheduling,
+          Notifications, Operations)
       - in: query
         name: limit
         schema:
           type: integer
         description: Max activity records
+      - in: query
+        name: organization_id
+        schema:
+          type: integer
+        description: Filter by academy ID
+      - in: query
+        name: search
+        schema:
+          type: string
+        description: Search actor, action, academy, or request ID
       tags:
       - platform-admin
       security:
@@ -5973,6 +6073,115 @@ paths:
           description: Inquiry received and dispatched.
         '503':
           description: Email dispatch unavailable.
+  /api/platform-admin/money/:
+    get:
+      operationId: platform_admin_money_retrieve
+      description: Real-time revenue, at-risk subscription alerts, tuition ledger,
+        and Paystack billing webhooks.
+      summary: Monitor Platform Revenue, Subscriptions & Payment Ledger
+      parameters:
+      - in: query
+        name: currency
+        schema:
+          type: string
+        description: Filter payments by currency (NGN, USD)
+      - in: query
+        name: limit
+        schema:
+          type: integer
+        description: Max payment records (default 100, max 250)
+      - in: query
+        name: organization_id
+        schema:
+          type: integer
+        description: Filter payments by academy ID
+      - in: query
+        name: q
+        schema:
+          type: string
+        description: Search reference, academy, student, or payer
+      - in: query
+        name: status
+        schema:
+          type: string
+        description: Filter payments by status (paid, pending, failed, abandoned)
+      tags:
+      - platform-admin
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformMoneyResponse'
+          description: ''
+  /api/platform-admin/name-change-requests/:
+    get:
+      operationId: platform_admin_name_change_requests_list
+      description: Lists academy name change requests for platform creator review.
+      summary: List Academy Name Change Requests
+      parameters:
+      - in: query
+        name: status
+        schema:
+          type: string
+        description: Filter by request status (pending, approved, rejected)
+      tags:
+      - platform-admin
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/PlatformNameChangeRequest'
+          description: ''
+  /api/platform-admin/name-change-requests/{id}/review/:
+    post:
+      operationId: platform_admin_name_change_requests_review_create
+      description: Allows the platform creator to approve or reject a pending academy
+        name change.
+      summary: Approve or Reject an Academy Name Change Request
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - platform-admin
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlatformNameChangeRequestReview'
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/PlatformNameChangeRequestReview'
+          multipart/form-data:
+            schema:
+              $ref: '#/components/schemas/PlatformNameChangeRequestReview'
+        required: true
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformNameChangeRequest'
+          description: ''
+        '400':
+          description: Invalid action or request already reviewed.
+        '404':
+          description: Name change request not found.
   /api/platform-admin/onboarding-dispatches/:
     get:
       operationId: platform_admin_onboarding_dispatches_list
@@ -6092,6 +6301,32 @@ paths:
                 items:
                   $ref: '#/components/schemas/SubscriberDetail'
           description: ''
+  /api/platform-admin/subscribers/{id}/:
+    get:
+      operationId: platform_admin_subscribers_retrieve
+      description: Returns full operational, people, billing, payment, and audit details
+        for one academy.
+      summary: Deep Academy Inspector for Platform Creator
+      parameters:
+      - in: path
+        name: id
+        schema:
+          type: integer
+        required: true
+      tags:
+      - platform-admin
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformAcademyDetail'
+          description: ''
+        '404':
+          description: Academy not found.
   /api/platform-admin/subscribers/{id}/manage/:
     post:
       operationId: platform_admin_subscribers_manage_create
@@ -6126,6 +6361,88 @@ paths:
           description: Subscription updated successfully.
         '404':
           description: Academy not found.
+  /api/platform-admin/system-logs/:
+    get:
+      operationId: platform_admin_system_logs_retrieve
+      description: 'Unified system log monitoring: audit logs, Paystack webhooks,
+        and email/notification deliveries.'
+      summary: Monitor Platform System Logs (Audit Trail, Webhooks & Delivery Logs)
+      parameters:
+      - in: query
+        name: category
+        schema:
+          type: string
+        description: Filter audit category
+      - in: query
+        name: limit
+        schema:
+          type: integer
+        description: Max records per stream (default 60, max 150)
+      - in: query
+        name: organization_id
+        schema:
+          type: integer
+        description: Filter logs by academy ID
+      - in: query
+        name: q
+        schema:
+          type: string
+        description: Search audit trail or delivery logs
+      tags:
+      - platform-admin
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformSystemLogsResponse'
+          description: ''
+  /api/platform-admin/users/:
+    get:
+      operationId: platform_admin_users_retrieve
+      description: Lists platform users with account metrics and academy memberships.
+      summary: Monitor All Platform Users
+      parameters:
+      - in: query
+        name: is_active
+        schema:
+          type: string
+        description: Filter by active status (true/false)
+      - in: query
+        name: limit
+        schema:
+          type: integer
+        description: Max user records (default 100, max 250)
+      - in: query
+        name: organization_id
+        schema:
+          type: integer
+        description: Filter by academy ID
+      - in: query
+        name: q
+        schema:
+          type: string
+        description: Search username, email, or name
+      - in: query
+        name: role
+        schema:
+          type: string
+        description: Filter by role (owner, teacher, student, parent, staff)
+      tags:
+      - platform-admin
+      security:
+      - tokenAuth: []
+      - cookieAuth: []
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PlatformUsersResponse'
+          description: ''
   /api/platform-admin/video-provider/:
     get:
       operationId: platform_admin_video_provider_retrieve
@@ -7672,6 +7989,14 @@ paths:
           description: Webhook event processed or acknowledged.
 components:
   schemas:
+    Action55fEnum:
+      enum:
+      - approve
+      - reject
+      type: string
+      description: |-
+        * `approve` - approve
+        * `reject` - reject
     ActorTypeEnum:
       enum:
       - USER
@@ -8254,6 +8579,9 @@ components:
       - auth.password_reset_requested
       - organization.created
       - organization.settings_updated
+      - organization.name_change_requested
+      - organization.name_changed
+      - organization.name_change_rejected
       - membership.created
       - membership.role_changed
       - membership.suspended
@@ -8317,6 +8645,9 @@ components:
         * `auth.password_reset_requested` - Password Reset Requested
         * `organization.created` - Organization Created
         * `organization.settings_updated` - Organization Settings Updated
+        * `organization.name_change_requested` - Organization Name Change Requested
+        * `organization.name_changed` - Organization Name Changed
+        * `organization.name_change_rejected` - Organization Name Change Rejected
         * `membership.created` - Membership Created
         * `membership.role_changed` - Membership Role Changed
         * `membership.suspended` - Membership Suspended
@@ -10945,6 +11276,120 @@ components:
       - updated_at
       - user
       - username
+    OrganizationNameChangeRequest:
+      type: object
+      description: Read shape for an academy's creator-reviewed name change request.
+      properties:
+        id:
+          type: integer
+          readOnly: true
+        organization:
+          type: integer
+          readOnly: true
+          description: The academy requesting a name change.
+        current_name:
+          type: string
+          readOnly: true
+          description: Snapshot of the academy's registered name when the request
+            was submitted.
+        requested_name:
+          type: string
+          readOnly: true
+          description: The new academy name requested by the owner or administrator.
+        reason:
+          type: string
+          readOnly: true
+          description: Justification provided by the academy for the requested rename.
+        status:
+          allOf:
+          - $ref: '#/components/schemas/OrganizationNameChangeRequestStatusEnum'
+          readOnly: true
+          default: pending
+          description: |-
+            Review status: pending, approved, or rejected.
+
+            * `pending` - Pending
+            * `approved` - Approved
+            * `rejected` - Rejected
+        status_display:
+          type: string
+          readOnly: true
+        requested_by:
+          type: integer
+          readOnly: true
+          nullable: true
+          description: Academy owner or admin who submitted the request.
+        requested_by_username:
+          type: string
+          readOnly: true
+          default: ''
+        reviewed_by:
+          type: integer
+          readOnly: true
+          nullable: true
+          description: Platform creator/admin who approved or rejected the request.
+        reviewed_by_username:
+          type: string
+          readOnly: true
+          default: ''
+        review_notes:
+          type: string
+          readOnly: true
+          description: Optional decision note from the platform creator.
+        reviewed_at:
+          type: string
+          format: date-time
+          readOnly: true
+          nullable: true
+          description: Timestamp when the platform creator reviewed this request.
+        created_at:
+          type: string
+          format: date-time
+          readOnly: true
+        updated_at:
+          type: string
+          format: date-time
+          readOnly: true
+      required:
+      - created_at
+      - current_name
+      - id
+      - organization
+      - reason
+      - requested_by
+      - requested_by_username
+      - requested_name
+      - review_notes
+      - reviewed_at
+      - reviewed_by
+      - reviewed_by_username
+      - status
+      - status_display
+      - updated_at
+    OrganizationNameChangeRequestCreate:
+      type: object
+      description: Payload for an academy owner/admin to request an official name
+        change.
+      properties:
+        requested_name:
+          type: string
+          maxLength: 120
+        reason:
+          type: string
+          maxLength: 1000
+      required:
+      - reason
+      - requested_name
+    OrganizationNameChangeRequestStatusEnum:
+      enum:
+      - pending
+      - approved
+      - rejected
+      type: string
+      description: |-
+        * `pending` - Pending
+        * `approved` - Approved
+        * `rejected` - Rejected
     OrganizationRoleEnum:
       enum:
       - owner
@@ -12289,6 +12734,215 @@ components:
           default: false
       required:
       - track
+    PlatformAcademyDetail:
+      type: object
+      description: Deep inspection payload for a single academy in the Creator Command
+        Center.
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        slug:
+          type: string
+        timezone:
+          type: string
+        currency:
+          type: string
+        is_active:
+          type: boolean
+        video_provider:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        owner_id:
+          type: integer
+          nullable: true
+        owner_username:
+          type: string
+        owner_email:
+          type: string
+        owner_name:
+          type: string
+        owner_last_login:
+          type: string
+          format: date-time
+          nullable: true
+        tier:
+          type: string
+        tier_display:
+          type: string
+        status:
+          type: string
+        status_display:
+          type: string
+        monthly_price_usd:
+          type: number
+          format: double
+          nullable: true
+        monthly_price_ngn:
+          type: number
+          format: double
+          nullable: true
+        current_period_end:
+          type: string
+          format: date-time
+          nullable: true
+        days_until_expiry:
+          type: integer
+          nullable: true
+        paystack_customer_code:
+          type: string
+        paystack_subscription_code:
+          type: string
+        paystack_subaccount_code:
+          type: string
+        paystack_subaccount_usd_code:
+          type: string
+        active_students_count:
+          type: integer
+        inactive_students_count:
+          type: integer
+        student_cap:
+          type: integer
+          nullable: true
+        teachers_count:
+          type: integer
+        admins_count:
+          type: integer
+        parents_count:
+          type: integer
+        total_members_count:
+          type: integer
+        completed_classes_count:
+          type: integer
+        scheduled_classes_count:
+          type: integer
+        cancelled_classes_count:
+          type: integer
+        tracks_count:
+          type: integer
+        pending_invitations_count:
+          type: integer
+        tuition_paid_ngn:
+          type: number
+          format: double
+        tuition_paid_usd:
+          type: number
+          format: double
+        tuition_paid_count:
+          type: integer
+        tuition_pending_count:
+          type: integer
+        tuition_failed_count:
+          type: integer
+        last_payment_at:
+          type: string
+          format: date-time
+          nullable: true
+        members:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformAcademyMember'
+        recent_payments:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformPaymentRecord'
+        recent_audit_logs:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformActivity'
+        name_change_requests:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformNameChangeRequest'
+      required:
+      - active_students_count
+      - admins_count
+      - cancelled_classes_count
+      - completed_classes_count
+      - created_at
+      - currency
+      - current_period_end
+      - days_until_expiry
+      - id
+      - inactive_students_count
+      - is_active
+      - last_payment_at
+      - members
+      - monthly_price_ngn
+      - monthly_price_usd
+      - name
+      - name_change_requests
+      - owner_email
+      - owner_id
+      - owner_last_login
+      - owner_name
+      - owner_username
+      - parents_count
+      - paystack_customer_code
+      - paystack_subaccount_code
+      - paystack_subaccount_usd_code
+      - paystack_subscription_code
+      - pending_invitations_count
+      - recent_audit_logs
+      - recent_payments
+      - scheduled_classes_count
+      - slug
+      - status
+      - status_display
+      - student_cap
+      - teachers_count
+      - tier
+      - tier_display
+      - timezone
+      - total_members_count
+      - tracks_count
+      - tuition_failed_count
+      - tuition_paid_count
+      - tuition_paid_ngn
+      - tuition_paid_usd
+      - tuition_pending_count
+      - updated_at
+      - video_provider
+    PlatformAcademyMember:
+      type: object
+      properties:
+        id:
+          type: integer
+        user_id:
+          type: integer
+        username:
+          type: string
+        email:
+          type: string
+        full_name:
+          type: string
+        role:
+          type: string
+        status:
+          type: string
+        last_login:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - created_at
+      - email
+      - full_name
+      - id
+      - last_login
+      - role
+      - status
+      - user_id
+      - username
     PlatformActivity:
       type: object
       description: Unified notable platform activity event.
@@ -12314,6 +12968,9 @@ components:
           type: string
         object_id:
           type: string
+        request_id:
+          type: string
+          default: ''
         metadata:
           type: object
           additionalProperties: {}
@@ -12367,6 +13024,58 @@ components:
       - id
       - message
       - title
+    PlatformAtRiskSubscription:
+      type: object
+      description: Subscription requiring creator attention (past due, disabled, or
+        expiring soon).
+      properties:
+        organization_id:
+          type: integer
+        organization_name:
+          type: string
+        organization_slug:
+          type: string
+        owner_email:
+          type: string
+        owner_name:
+          type: string
+        tier:
+          type: string
+        status:
+          type: string
+        currency:
+          type: string
+        monthly_price_usd:
+          type: number
+          format: double
+          nullable: true
+        monthly_price_ngn:
+          type: number
+          format: double
+          nullable: true
+        current_period_end:
+          type: string
+          format: date-time
+          nullable: true
+        days_remaining:
+          type: integer
+          nullable: true
+        risk_reason:
+          type: string
+      required:
+      - currency
+      - current_period_end
+      - days_remaining
+      - monthly_price_ngn
+      - monthly_price_usd
+      - organization_id
+      - organization_name
+      - organization_slug
+      - owner_email
+      - owner_name
+      - risk_reason
+      - status
+      - tier
     PlatformContactInquiry:
       type: object
       description: Public contact inquiry submission payload.
@@ -12388,6 +13097,189 @@ components:
       - email
       - message
       - name
+    PlatformDeliveryLog:
+      type: object
+      description: Notification or invitation delivery outcome for system reliability
+        monitoring.
+      properties:
+        id:
+          type: integer
+        source:
+          type: string
+        organization_id:
+          type: integer
+          nullable: true
+        organization_name:
+          type: string
+        recipient:
+          type: string
+        channel:
+          type: string
+        provider:
+          type: string
+        status:
+          type: string
+        attempt_count:
+          type: integer
+        error_code:
+          type: string
+        error_message:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - attempt_count
+      - channel
+      - created_at
+      - error_code
+      - error_message
+      - id
+      - organization_id
+      - organization_name
+      - provider
+      - recipient
+      - source
+      - status
+    PlatformMoneyResponse:
+      type: object
+      properties:
+        summary:
+          $ref: '#/components/schemas/PlatformMoneySummary'
+        at_risk_subscriptions:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformAtRiskSubscription'
+        payments:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformPaymentRecord'
+        billing_webhooks:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformWebhookLog'
+      required:
+      - at_risk_subscriptions
+      - billing_webhooks
+      - payments
+      - summary
+    PlatformMoneySummary:
+      type: object
+      properties:
+        mrr_usd:
+          type: number
+          format: double
+        mrr_ngn:
+          type: number
+          format: double
+        active_subscriptions:
+          type: integer
+        pending_subscriptions:
+          type: integer
+        past_due_subscriptions:
+          type: integer
+        disabled_subscriptions:
+          type: integer
+        expiring_soon_count:
+          type: integer
+        tuition_paid_ngn:
+          type: number
+          format: double
+        tuition_paid_usd:
+          type: number
+          format: double
+        tuition_paid_count:
+          type: integer
+        tuition_pending_count:
+          type: integer
+        tuition_failed_count:
+          type: integer
+      required:
+      - active_subscriptions
+      - disabled_subscriptions
+      - expiring_soon_count
+      - mrr_ngn
+      - mrr_usd
+      - past_due_subscriptions
+      - pending_subscriptions
+      - tuition_failed_count
+      - tuition_paid_count
+      - tuition_paid_ngn
+      - tuition_paid_usd
+      - tuition_pending_count
+    PlatformNameChangeRequest:
+      type: object
+      description: Academy name change request presented in the Platform Creator Command
+        Center.
+      properties:
+        id:
+          type: integer
+        organization_id:
+          type: integer
+        organization_slug:
+          type: string
+        current_name:
+          type: string
+        requested_name:
+          type: string
+        reason:
+          type: string
+        status:
+          type: string
+        status_display:
+          type: string
+        requested_by_username:
+          type: string
+        requested_by_email:
+          type: string
+        reviewed_by_username:
+          type: string
+        review_notes:
+          type: string
+        reviewed_at:
+          type: string
+          format: date-time
+          nullable: true
+        subscription_status:
+          type: string
+        subscription_tier:
+          type: string
+        paystack_customer_code:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+      required:
+      - created_at
+      - current_name
+      - id
+      - organization_id
+      - organization_slug
+      - paystack_customer_code
+      - reason
+      - requested_by_email
+      - requested_by_username
+      - requested_name
+      - review_notes
+      - reviewed_at
+      - reviewed_by_username
+      - status
+      - status_display
+      - subscription_status
+      - subscription_tier
+    PlatformNameChangeRequestReview:
+      type: object
+      description: Payload for the platform creator to approve or reject an academy
+        rename request.
+      properties:
+        action:
+          $ref: '#/components/schemas/Action55fEnum'
+        review_notes:
+          type: string
+          default: ''
+          maxLength: 1000
+      required:
+      - action
     PlatformOverview:
       type: object
       description: Executive KPI metrics for the platform creator.
@@ -12402,6 +13294,24 @@ components:
           type: integer
         disabled_subscribers:
           type: integer
+        expiring_soon_subscribers:
+          type: integer
+          default: 0
+        total_users:
+          type: integer
+          default: 0
+        active_users:
+          type: integer
+          default: 0
+        new_users_7d:
+          type: integer
+          default: 0
+        new_users_30d:
+          type: integer
+          default: 0
+        users_by_role:
+          type: object
+          additionalProperties: {}
         total_students:
           type: integer
         total_teachers:
@@ -12414,12 +13324,38 @@ components:
         mrr_ngn:
           type: number
           format: double
+        total_tuition_volume_usd:
+          type: number
+          format: double
+          default: 0.0
+        total_tuition_volume_ngn:
+          type: number
+          format: double
+          default: 0.0
+        paid_tuition_count:
+          type: integer
+          default: 0
+        pending_tuition_count:
+          type: integer
+          default: 0
+        failed_tuition_count:
+          type: integer
+          default: 0
         platform_gross_volume_usd:
           type: number
           format: double
         platform_gross_volume_ngn:
           type: number
           format: double
+        pending_name_change_requests:
+          type: integer
+          default: 0
+        failed_deliveries_24h:
+          type: integer
+          default: 0
+        recent_webhooks_24h:
+          type: integer
+          default: 0
         tiers_distribution:
           type: object
           additionalProperties: {}
@@ -12440,6 +13376,57 @@ components:
       - total_students
       - total_teachers
       - trial_subscribers
+    PlatformPaymentRecord:
+      type: object
+      description: Tuition payment transaction row for creator financial monitoring.
+      properties:
+        id:
+          type: integer
+        reference:
+          type: string
+        organization_id:
+          type: integer
+        organization_name:
+          type: string
+        organization_slug:
+          type: string
+        student_username:
+          type: string
+        student_email:
+          type: string
+        payer_username:
+          type: string
+        payer_email:
+          type: string
+        amount:
+          type: number
+          format: double
+        currency:
+          type: string
+        status:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        paid_at:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+      - amount
+      - created_at
+      - currency
+      - id
+      - organization_id
+      - organization_name
+      - organization_slug
+      - paid_at
+      - payer_email
+      - payer_username
+      - reference
+      - status
+      - student_email
+      - student_username
     PlatformSubscription:
       type: object
       description: Current subscription status and capacity usage for an academy.
@@ -12531,6 +13518,154 @@ components:
       - student_cap
       - tier
       - updated_at
+    PlatformSystemLogsResponse:
+      type: object
+      properties:
+        summary:
+          $ref: '#/components/schemas/PlatformSystemLogsSummary'
+        audit_logs:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformActivity'
+        webhook_events:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformWebhookLog'
+        delivery_logs:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformDeliveryLog'
+      required:
+      - audit_logs
+      - delivery_logs
+      - summary
+      - webhook_events
+    PlatformSystemLogsSummary:
+      type: object
+      properties:
+        total_audit_logs_24h:
+          type: integer
+        security_events_24h:
+          type: integer
+        billing_webhooks_24h:
+          type: integer
+        tuition_webhooks_24h:
+          type: integer
+        failed_deliveries_24h:
+          type: integer
+      required:
+      - billing_webhooks_24h
+      - failed_deliveries_24h
+      - security_events_24h
+      - total_audit_logs_24h
+      - tuition_webhooks_24h
+    PlatformUserMembership:
+      type: object
+      description: Compact academy membership summary attached to a platform user.
+      properties:
+        organization_id:
+          type: integer
+        organization_name:
+          type: string
+        organization_slug:
+          type: string
+        role:
+          type: string
+        status:
+          type: string
+      required:
+      - organization_id
+      - organization_name
+      - organization_slug
+      - role
+      - status
+    PlatformUserRecord:
+      type: object
+      description: Platform-wide user account view for creator monitoring.
+      properties:
+        id:
+          type: integer
+        username:
+          type: string
+        email:
+          type: string
+        first_name:
+          type: string
+        last_name:
+          type: string
+        full_name:
+          type: string
+        role:
+          type: string
+        is_minor:
+          type: boolean
+        is_active:
+          type: boolean
+        is_staff:
+          type: boolean
+        is_superuser:
+          type: boolean
+        timezone:
+          type: string
+        date_joined:
+          type: string
+          format: date-time
+        last_login:
+          type: string
+          format: date-time
+          nullable: true
+        academies:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformUserMembership'
+      required:
+      - academies
+      - date_joined
+      - email
+      - first_name
+      - full_name
+      - id
+      - is_active
+      - is_minor
+      - is_staff
+      - is_superuser
+      - last_login
+      - last_name
+      - role
+      - timezone
+      - username
+    PlatformUsersResponse:
+      type: object
+      properties:
+        summary:
+          $ref: '#/components/schemas/PlatformUsersSummary'
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlatformUserRecord'
+      required:
+      - results
+      - summary
+    PlatformUsersSummary:
+      type: object
+      properties:
+        total:
+          type: integer
+        active:
+          type: integer
+        inactive:
+          type: integer
+        new_7d:
+          type: integer
+        by_role:
+          type: object
+          additionalProperties: {}
+      required:
+      - active
+      - by_role
+      - inactive
+      - new_7d
+      - total
     PlatformVideoConfig:
       type: object
       description: Serializer for platform-wide live video classroom provider configuration.
@@ -12575,6 +13710,33 @@ components:
       - jitsi
       type: string
       description: '* `jitsi` - jitsi'
+    PlatformWebhookLog:
+      type: object
+      description: Unified Paystack billing or tuition webhook processing record.
+      properties:
+        id:
+          type: integer
+        source:
+          type: string
+        event_id:
+          type: string
+        event_type:
+          type: string
+        organization_name:
+          type: string
+        summary:
+          type: string
+        processed_at:
+          type: string
+          format: date-time
+      required:
+      - event_id
+      - event_type
+      - id
+      - organization_name
+      - processed_at
+      - source
+      - summary
     PricingAgreement:
       type: object
       description: |-
@@ -13485,20 +14647,12 @@ components:
         by a teacher.
       properties:
         action:
-          $ref: '#/components/schemas/SessionalExamReviewActionEnum'
+          $ref: '#/components/schemas/Action55fEnum'
         review_comments:
           type: string
           default: ''
       required:
       - action
-    SessionalExamReviewActionEnum:
-      enum:
-      - approve
-      - reject
-      type: string
-      description: |-
-        * `approve` - approve
-        * `reject` - reject
     SessionalExamStatusEnum:
       enum:
       - draft
@@ -14633,6 +15787,9 @@ components:
           type: string
         slug:
           type: string
+        timezone:
+          type: string
+          default: UTC
         owner_id:
           type: integer
           nullable: true
@@ -14671,12 +15828,51 @@ components:
           nullable: true
         teachers_count:
           type: integer
+        admins_count:
+          type: integer
+          default: 0
+        parents_count:
+          type: integer
+          default: 0
+        total_members_count:
+          type: integer
+          default: 0
+        completed_classes_count:
+          type: integer
+          default: 0
+        scheduled_classes_count:
+          type: integer
+          default: 0
+        tuition_paid_ngn:
+          type: number
+          format: double
+          default: 0.0
+        tuition_paid_usd:
+          type: number
+          format: double
+          default: 0.0
+        tuition_payments_count:
+          type: integer
+          default: 0
         paystack_customer_code:
           type: string
         paystack_subscription_code:
           type: string
         paystack_subaccount_code:
           type: string
+        paystack_subaccount_usd_code:
+          type: string
+          default: ''
+        has_paystack_subaccount:
+          type: boolean
+          default: false
+        pending_name_change_request_name:
+          type: string
+          default: ''
+        last_activity_at:
+          type: string
+          format: date-time
+          nullable: true
         is_active:
           type: boolean
         onboarding_email_sent_at:
@@ -14757,7 +15953,8 @@ components:
       - sent_by_username
     SubscriberSubscriptionManage:
       type: object
-      description: Payload to update an academy's platform subscription.
+      description: Payload to update an academy's platform subscription or perform
+        creator rename.
       properties:
         action:
           $ref: '#/components/schemas/SubscriberSubscriptionManageActionEnum'
@@ -14769,6 +15966,13 @@ components:
           type: integer
           maximum: 365
           minimum: 1
+        name:
+          type: string
+          maxLength: 120
+        notes:
+          type: string
+          default: ''
+          maxLength: 1000
       required:
       - action
     SubscriberSubscriptionManageActionEnum:
@@ -14778,6 +15982,7 @@ components:
       - comp
       - suspend
       - extend_period
+      - rename
       type: string
       description: |-
         * `update_tier` - update_tier
@@ -14785,6 +15990,7 @@ components:
         * `comp` - comp
         * `suspend` - suspend
         * `extend_period` - extend_period
+        * `rename` - rename
     SubscriptionInitializeResponse:
       type: object
       description: Response payload returned upon initializing platform subscription

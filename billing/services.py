@@ -309,6 +309,8 @@ def initialize_platform_subscription(
 
     metadata = {
         "organization_id": organization.pk,
+        "organization_name": organization.name,
+        "organization_slug": organization.slug,
         "tier": tier,
         "currency": currency,
         "type": "platform_subscription",

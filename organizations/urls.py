@@ -22,6 +22,7 @@ from .views import (
     OrganizationDetailView,
     OrganizationMembershipDetailView,
     OrganizationMembershipListView,
+    OrganizationNameChangeRequestListCreateView,
     OrganizationInvitationListCreateView,
     OrganizationInvitationAcceptView,
     OrganizationInvitationPreviewView,
@@ -39,6 +40,11 @@ urlpatterns = [
     path("mine/", MyOrganizationListView.as_view(), name="organization-mine"),
     path("<int:pk>/", OrganizationDetailView.as_view(), name="organization-detail"),
     path("<int:pk>/branding/", OrganizationBrandingView.as_view(), name="organization-branding"),
+    path(
+        "<int:organization_pk>/name-change-requests/",
+        OrganizationNameChangeRequestListCreateView.as_view(),
+        name="name-change-request-list",
+    ),
     path(
         "<int:organization_pk>/memberships/",
         OrganizationMembershipListView.as_view(),

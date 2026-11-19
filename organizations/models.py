@@ -791,3 +791,121 @@ class InvitationDelivery(models.Model):
             f"Delivery #{self.pk} for invitation #{self.invitation_id} "
             f"via {self.channel} ({self.status})"
         )
+
+
+class NameChangeRequestStatus(models.TextChoices):
+    """Lifecycle of an academy name change request requiring platform creator approval."""
+
+    PENDING = "pending", "Pending"
+    APPROVED = "approved", "Approved"
+    REJECTED = "rejected", "Rejected"
+
+
+class OrganizationNameChangeRequest(models.Model):
+    """Creator-approved workflow for renaming an academy after registration.
+
+    Academy names are locked after onboarding so subscription billing, Paystack
+    references, and creator payment reconciliation cannot be disrupted by
+    unilateral renames. An academy owner or admin submits a request; only a
+    platform creator/admin may approve or reject it.
+    """
+
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.CASCADE,
+        related_name="name_change_requests",
+        help_text="The academy requesting a name change.",
+    )
+    current_name = models.CharField(
+        max_length=120,
+        help_text="Snapshot of the academy's registered name when the request was submitted.",
+    )
+    requested_name = models.CharField(
+        max_length=120,
+        help_text="The new academy name requested by the owner or administrator.",
+    )
+    reason = models.TextField(
+        blank=True,
+        default="",
+        help_text="Justification provided by the academy for the requested rename.",
+    )
+    status = models.CharField(
+        max_length=16,
+        choices=NameChangeRequestStatus.choices,
+        default=NameChangeRequestStatus.PENDING,
+        db_index=True,
+        help_text="Review status: pending, approved, or rejected.",
+    )
+    requested_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="academy_name_change_requests",
+        help_text="Academy owner or admin who submitted the request.",
+    )
+    reviewed_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="reviewed_academy_name_change_requests",
+        help_text="Platform creator/admin who approved or rejected the request.",
+    )
+    review_notes = models.TextField(
+        blank=True,
+        default="",
+        help_text="Optional decision note from the platform creator.",
+    )
+    reviewed_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="Timestamp when the platform creator reviewed this request.",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-created_at", "-pk"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["organization"],
+                condition=Q(status="pending"),
+                name="unique_pending_name_change_request_per_org",
+                violation_error_message=(
+                    "This academy already has a pending name change request awaiting creator review."
+                ),
+            )
+        ]
+
+    def clean(self):
+        if self.requested_name:
+            self.requested_name = self.requested_name.strip()
+        if not self.requested_name:
+            raise ValidationError(
+                {"requested_name": ValidationError("Requested academy name cannot be blank.", code="blank")}
+            )
+        if self.current_name:
+            self.current_name = self.current_name.strip()
+        elif self.organization_id:
+            self.current_name = self.organization.name
+        if (
+            self.status == NameChangeRequestStatus.PENDING
+            and self.current_name
+            and self.requested_name.lower() == self.current_name.lower()
+        ):
+            raise ValidationError(
+                {
+                    "requested_name": ValidationError(
+                        "Requested name must be different from the current academy name.",
+                        code="unchanged_name",
+                    )
+                }
+            )
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"{self.current_name} -> {self.requested_name} ({self.status})"

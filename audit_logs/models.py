@@ -13,6 +13,9 @@ class AuditAction(models.TextChoices):
     # Organization / membership
     ORGANIZATION_CREATED = "organization.created"
     ORGANIZATION_SETTINGS_UPDATED = "organization.settings_updated"
+    ORGANIZATION_NAME_CHANGE_REQUESTED = "organization.name_change_requested"
+    ORGANIZATION_NAME_CHANGED = "organization.name_changed"
+    ORGANIZATION_NAME_CHANGE_REJECTED = "organization.name_change_rejected"
     MEMBERSHIP_CREATED = "membership.created"
     MEMBERSHIP_ROLE_CHANGED = "membership.role_changed"
     MEMBERSHIP_SUSPENDED = "membership.suspended"
