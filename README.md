@@ -1,8 +1,6 @@
 # Quran Academy Platform
 
-Django REST backend for a Quran/Arabic teaching academy. Product context lives in
-`docs/mvp-spec.md`; the working conventions live in `CLAUDE.md`; each phase has a
-spec under `specs/`.
+Django REST backend for a multi-tenant Quran/Arabic teaching academy platform. Architecture and domain execution flows are documented in [`BACKEND_ARCHITECTURE_AND_FLOWS.md`](BACKEND_ARCHITECTURE_AND_FLOWS.md).
 
 ## Running it from a fresh clone
 
